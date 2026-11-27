@@ -82,3 +82,9 @@ select,input[type=number]{min-height:44px;border-radius:12px;border:1px solid va
 code{background:var(--soft);padding:1px 5px;border-radius:5px;font-size:14px}
 @media (max-width:420px){.title{font-size:19px}.grid2{grid-template-columns:minmax(0,1fr)}}
 @media (prefers-reduced-motion:reduce){.progress .bar{transition:none}}
+.tabplay{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 14px 0}
+.tabbtn{background:var(--pick);border-color:var(--pick);color:var(--pick-ink);min-width:150px;font-size:17px}
+.tabbtn.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
+.speeds{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.speeds button{border:0;border-radius:0;min-width:62px;padding:0 10px;font:700 15px Figtree,sans-serif}
+.speeds button.on{background:var(--soft);color:var(--pick)}

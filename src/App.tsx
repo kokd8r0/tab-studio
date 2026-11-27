@@ -4,7 +4,7 @@ import { STANDARD_TUNING, MAX_FRET } from './core/types';
 import { assignTab, reassignOne, pitchName } from './core/tab';
 import { TabView, TAB_HEIGHT } from './ui/TabView';
 import { saveProject, listProjects, deleteProject, saveAudio, loadAudio } from './ui/storage';
-import { saveFile, pluck, audioCtx } from './ui/platform';
+import { saveFile, pluck, pluckAt, stopAllVoices, audioCtx } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
@@ -52,6 +52,11 @@ export default function App() {
   const [minMs, setMinMs] = useState(60);
   const [hearTab, setHearTab] = useState(false);
   const [mergeRing, setMergeRing] = useState(false);
+  const [tabPlaying, setTabPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [withAudio, setWithAudio] = useState(false);
+  const [loop, setLoop] = useState(false);
+  const tabRef = useRef<{ timer: number; raf: number } | null>(null);
   const [midiChoice, setMidiChoice] = useState<null | { bpm: number; timeSig: [number, number]; tracks: { name: string; notes: NoteEvent[]; isDrum: boolean }[] }>(null);
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -115,7 +120,7 @@ export default function App() {
     let raf = 0;
     const loop = () => {
       const a = audioRef.current;
-      if (a) setTime(a.currentTime);
+      if (a && !tabRef.current) setTime(a.currentTime);
       raf = requestAnimationFrame(loop);
     };
     if (playing) raf = requestAnimationFrame(loop);
@@ -127,11 +132,107 @@ export default function App() {
   useEffect(() => {
     const prev = lastTimeRef.current;
     lastTimeRef.current = time;
-    if (!playing || !hearTab || time < prev || time - prev > 0.5) return;
+    if (!playing || !hearTab || tabRef.current || time < prev || time - prev > 0.5) return;
     for (const n of project.notes) if (n.start >= prev && n.start < time) pluck(n.pitch, 0, n.duration, n.velocity);
   }, [time, playing, hearTab, project.notes]);
 
+  // ---- TAB譜そのものを演奏する ----
+  // AudioContext の時計を基準に、少し先（0.35秒ぶん）の音を順番に予約していく。
+  // 画面の再生位置は「開始位置 + 経過時間 × 速さ」で計算する。
+  const stopTab = useCallback(() => {
+    const r = tabRef.current;
+    if (r) {
+      clearInterval(r.timer);
+      cancelAnimationFrame(r.raf);
+    }
+    tabRef.current = null;
+    stopAllVoices();
+    setTabPlaying(false);
+    const a = audioRef.current;
+    if (a) {
+      a.pause();
+      a.playbackRate = 1;
+    }
+  }, []);
+  useEffect(() => () => stopTab(), [stopTab]);
+
+  const startTab = (fromIn: number) => {
+    const notes = project.notes.slice().sort((a, b) => a.start - b.start);
+    if (!notes.length) {
+      setMsg('まだTAB譜に音がありません');
+      return;
+    }
+    const songEnd = Math.max(...notes.map((n) => n.start + n.duration));
+    const partial = project.range && (project.range.start > 0.05 || project.range.end < duration - 0.05);
+    const loopStart = loop && partial ? project.range!.start : 0;
+    const stopAt = loop && partial ? Math.min(project.range!.end, songEnd) : songEnd;
+    let from = fromIn;
+    if (from >= stopAt - 0.05 || from < loopStart - 0.05) from = loop ? loopStart : Math.max(0, notes[0].start - 0.3);
+    const c = audioCtx();
+    const sp = speed;
+    const t0 = c.currentTime + 0.12;
+    let idx = notes.findIndex((n) => n.start >= from - 0.001);
+    if (idx < 0) idx = notes.length;
+    const schedule = () => {
+      const horizon = c.currentTime + 0.35;
+      while (idx < notes.length) {
+        const n = notes[idx];
+        if (n.start > stopAt) {
+          idx = notes.length;
+          break;
+        }
+        const t = t0 + (n.start - from) / sp;
+        if (t > horizon) break;
+        pluckAt(c, n.pitch, Math.max(t, c.currentTime), Math.min(n.duration, stopAt - n.start + 0.3) / sp, n.velocity);
+        idx++;
+      }
+    };
+    const a = audioRef.current;
+    if (a) {
+      a.pause();
+      if (withAudio && audioUrl) {
+        a.currentTime = from;
+        a.playbackRate = sp;
+        try {
+          (a as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+        } catch {
+          /* noop */
+        }
+        setTimeout(() => void a.play().catch(() => undefined), 120);
+      }
+    }
+    const r = { timer: 0, raf: 0 };
+    const tick = () => {
+      const songT = from + (c.currentTime - t0) * sp;
+      setTime(Math.min(stopAt, Math.max(from, songT)));
+      if (songT > stopAt + 0.4) {
+        if (loop) {
+          clearInterval(r.timer);
+          stopAllVoices();
+          tabRef.current = null;
+          startTabRef.current(loopStart);
+          return;
+        }
+        stopTab();
+        return;
+      }
+      r.raf = requestAnimationFrame(tick);
+    };
+    schedule();
+    r.timer = window.setInterval(schedule, 60);
+    r.raf = requestAnimationFrame(tick);
+    tabRef.current = r;
+    setTabPlaying(true);
+  };
+  const startTabRef = useRef(startTab);
+  startTabRef.current = startTab;
+  const toggleTab = () => {
+    if (tabRef.current) stopTab();
+    else startTab(time);
+  };
+
   const togglePlay = async () => {
+    if (tabRef.current) stopTab();
     const a = audioRef.current;
     if (!a || !audioUrl) {
       setMsg('先に音源を読み込んでください');
@@ -147,6 +248,7 @@ export default function App() {
     } else a.pause();
   };
   const seek = (t: number) => {
+    if (tabRef.current) stopTab();
     const a = audioRef.current;
     const tt = Math.max(0, Math.min(duration || t, t));
     if (a) a.currentTime = tt;
@@ -300,7 +402,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (selected && !playing) pluck(selected.pitch, 0, 0.5, 0.6);
+    if (selected && !playing && !tabRef.current) pluck(selected.pitch, 0, 0.5, 0.6);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.pitch]);
 
@@ -553,12 +655,41 @@ export default function App() {
           </div>
         </div>
         <div style={{ minHeight: TAB_HEIGHT }}>
-          <TabView project={project} duration={Math.max(duration, ...project.notes.map((n) => n.start + n.duration))} pxPerSec={pxPerSec} playhead={time} playing={playing} selectedId={selectedId} addMode={addMode} dark={dark} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} />
+          <TabView project={project} duration={Math.max(duration, ...project.notes.map((n) => n.start + n.duration))} pxPerSec={pxPerSec} playhead={time} playing={playing || tabPlaying} selectedId={selectedId} addMode={addMode} dark={dark} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} />
+        </div>
+        <div className="tabplay">
+          <button className={tabPlaying ? 'tabbtn on' : 'tabbtn'} onClick={toggleTab} disabled={!project.notes.length}>
+            {tabPlaying ? '❚❚ 止める' : '▶ TABを再生'}
+          </button>
+          <div className="speeds" role="group" aria-label="速さ">
+            {[0.5, 0.75, 1].map((v) => (
+              <button
+                key={v}
+                className={speed === v ? 'on' : ''}
+                onClick={() => {
+                  setSpeed(v);
+                  if (tabRef.current) stopTab();
+                }}
+              >
+                {v * 100}%
+              </button>
+            ))}
+          </div>
         </div>
         <div className="row wrap below">
           <label className="check">
-            <input type="checkbox" checked={hearTab} onChange={(e) => setHearTab(e.target.checked)} /> 再生中にTABの音も鳴らす
+            <input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} /> くり返す
           </label>
+          {audioUrl && (
+            <label className="check">
+              <input type="checkbox" checked={withAudio} onChange={(e) => setWithAudio(e.target.checked)} /> 原曲も重ねる
+            </label>
+          )}
+          {audioUrl && (
+            <label className="check">
+              <input type="checkbox" checked={hearTab} onChange={(e) => setHearTab(e.target.checked)} /> 原曲の再生中もTABを鳴らす
+            </label>
+          )}
           <button className="ghost small" onClick={reassignAll} disabled={!project.notes.length}>
             弦・フレットを決め直す
           </button>

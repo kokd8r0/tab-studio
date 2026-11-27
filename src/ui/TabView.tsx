@@ -42,7 +42,7 @@ export function TabView(p: TabViewProps) {
     const sc = scrollRef.current;
     const cv = canvasRef.current;
     if (!sc || !cv) return;
-    const { project, pxPerSec, playhead, selectedId, dark, duration } = propsRef.current;
+    const { project, pxPerSec, playhead, selectedId, dark, duration, playing } = propsRef.current;
     const col = palette(dark);
     const dpr = window.devicePixelRatio || 1;
     const W = sc.clientWidth;
@@ -134,11 +134,12 @@ export function TabView(p: TabViewProps) {
       g.font = '700 15px Figtree, system-ui, sans-serif';
       const w = Math.max(14, g.measureText(label).width + 6);
       const sel = n.id === selectedId;
-      g.fillStyle = sel ? col.sel : col.bg;
+      const sounding = playing && playhead >= n.start && playhead < n.start + Math.max(0.12, Math.min(n.duration, 0.4));
+      g.fillStyle = sel ? col.sel : sounding ? col.play : col.bg;
       g.beginPath();
       g.roundRect ? g.roundRect(x - w / 2, y - 9, w, 18, 5) : g.rect(x - w / 2, y - 9, w, 18);
       g.fill();
-      g.fillStyle = sel ? '#ffffff' : n.locked ? col.lock : col.text;
+      g.fillStyle = sel || sounding ? '#ffffff' : n.locked ? col.lock : col.text;
       g.fillText(label, x, y + 1);
     }
     g.textBaseline = 'alphabetic';

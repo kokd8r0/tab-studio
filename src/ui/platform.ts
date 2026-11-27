@@ -54,32 +54,84 @@ export function audioCtx(): AudioContext {
   return ctx;
 }
 
+// 弦をはじいた音を「カープラス・ストロング法」で作る。
+// ランダムな雑音を、弦1往復ぶんの長さのループに入れて、少しずつならしながら繰り返すと、
+// だんだん角が取れて「ポーン」と減衰する弦の音になる。音の高さごとに1回だけ作って使い回す。
+const ksCache = new Map<number, AudioBuffer>();
+function ksBuffer(c: AudioContext, pitch: number): AudioBuffer {
+  const hit = ksCache.get(pitch);
+  if (hit && hit.sampleRate === c.sampleRate) return hit;
+  const sr = c.sampleRate;
+  const f = 440 * Math.pow(2, (pitch - 69) / 12);
+  const len = Math.floor(sr * 2.4);
+  const buf = c.createBuffer(1, len, sr);
+  const out = buf.getChannelData(0);
+  const period = sr / f;
+  const N = Math.max(2, Math.floor(period));
+  const frac = period - N; // 半端ぶんは1次の補間で音程を合わせる
+  const ring = new Float32Array(N);
+  // はじいた瞬間の形：少し丸めた雑音（ピックで弾いた感じ）
+  let prev = 0;
+  for (let i = 0; i < N; i++) {
+    const r = Math.random() * 2 - 1;
+    prev = prev * 0.5 + r * 0.5;
+    ring[i] = prev;
+  }
+  // 低い弦ほどゆっくり減衰
+  const decay = 0.996 + Math.min(0.0035, (60 - Math.min(pitch, 60)) * 0.00015);
+  let idx = 0;
+  let last = 0;
+  for (let i = 0; i < len; i++) {
+    const a = ring[idx];
+    const b = ring[(idx + 1) % N];
+    const v = decay * (0.5 * (a + b));
+    const y = v * (1 - frac) + last * frac;
+    last = v;
+    ring[idx] = y;
+    out[i] = a;
+    idx = (idx + 1) % N;
+  }
+  // 音量をそろえる
+  let peak = 0;
+  for (let i = 0; i < Math.min(len, sr / 10); i++) peak = Math.max(peak, Math.abs(out[i]));
+  if (peak > 0) for (let i = 0; i < len; i++) out[i] /= peak;
+  ksCache.set(pitch, buf);
+  return buf;
+}
+
+/** 弦の音を鳴らす。when = 今から何秒後か、dur = 押さえている長さ（秒） */
 export function pluck(pitch: number, when = 0, dur = 0.6, vel = 0.7): void {
   const c = audioCtx();
-  const t = c.currentTime + Math.max(0, when);
-  const f = 440 * Math.pow(2, (pitch - 69) / 12);
+  pluckAt(c, pitch, c.currentTime + Math.max(0, when), dur, vel);
+}
+
+const voices = new Set<AudioBufferSourceNode>();
+
+/** AudioContext の時計で決めた時刻 t に鳴らす（TAB再生で使う） */
+export function pluckAt(c: AudioContext, pitch: number, t: number, dur: number, vel: number): void {
+  const src = c.createBufferSource();
+  src.buffer = ksBuffer(c, pitch);
   const g = c.createGain();
-  const lp = c.createBiquadFilter();
-  lp.type = 'lowpass';
-  lp.frequency.setValueAtTime(Math.min(9000, f * 8), t);
-  lp.frequency.exponentialRampToValueAtTime(Math.max(200, f * 1.5), t + Math.min(1.2, dur + 0.3));
-  const amp = 0.18 * (0.4 + 0.6 * vel);
-  g.gain.setValueAtTime(0.0001, t);
-  g.gain.exponentialRampToValueAtTime(amp, t + 0.005);
-  g.gain.exponentialRampToValueAtTime(0.0001, t + Math.min(2.5, dur + 0.5));
-  for (const [mult, type, lvl] of [
-    [1, 'triangle', 1],
-    [2, 'sine', 0.35],
-    [3, 'sine', 0.12],
-  ] as const) {
-    const o = c.createOscillator();
-    const og = c.createGain();
-    o.type = type;
-    o.frequency.setValueAtTime(f * mult, t);
-    og.gain.value = lvl;
-    o.connect(og).connect(lp);
-    o.start(t);
-    o.stop(t + Math.min(2.6, dur + 0.6));
+  const amp = 0.22 * (0.35 + 0.65 * Math.max(0, Math.min(1, vel)));
+  const hold = Math.max(0.08, Math.min(2.2, dur));
+  g.gain.setValueAtTime(amp, t);
+  g.gain.setValueAtTime(amp, t + hold);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + hold + 0.12); // 指を離したら止まる
+  src.connect(g).connect(c.destination);
+  src.start(t);
+  src.stop(t + hold + 0.15);
+  voices.add(src);
+  src.onended = () => voices.delete(src);
+}
+
+/** 鳴っている音・予約した音を全部止める */
+export function stopAllVoices(): void {
+  for (const v of voices) {
+    try {
+      v.stop();
+    } catch {
+      /* noop */
+    }
   }
-  lp.connect(g).connect(c.destination);
+  voices.clear();
 }
