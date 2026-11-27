@@ -1,0 +1,238 @@
+// TAB譜の表示（横スクロールのタイムライン）。
+// 横方向 = 時間（秒）、6本の線 = 弦（上が1弦）。数字 = フレット。
+// 小節線はテンポ（BPM）・拍子・1拍目の位置から計算して引く。
+import { useEffect, useRef } from 'react';
+import type { Project, TabNote } from '../core/types';
+
+export interface TabViewProps {
+  project: Project;
+  duration: number;
+  pxPerSec: number;
+  playhead: number;
+  playing: boolean;
+  selectedId: string | null;
+  addMode: boolean;
+  dark: boolean;
+  onSelect: (id: string | null) => void;
+  onAdd: (time: number, string: number) => void;
+  onSeek: (time: number) => void;
+}
+
+const HEAD = 30; // 上の時間・小節番号の帯
+const GAP = 30; // 弦と弦の間隔
+const PAD = 18;
+export const TAB_HEIGHT = HEAD + GAP * 5 + PAD * 2 + 4;
+const LEFT = 46; // 左端の「TAB」表示ぶん
+
+function palette(dark: boolean) {
+  return dark
+    ? { bg: '#151a22', line: '#5b6576', text: '#f2f4f8', sub: '#9aa4b5', bar: '#7c879a', head: '#1d2430', play: '#ff7a45', sel: '#ff7a45', lock: '#6cb2ff', range: 'rgba(255,122,69,.10)', sustain: 'rgba(108,178,255,.35)' }
+    : { bg: '#ffffff', line: '#9aa3b2', text: '#11151c', sub: '#5d6676', bar: '#3a4250', head: '#f3f5f9', play: '#ff4d12', sel: '#ff4d12', lock: '#0a63d6', range: 'rgba(255,77,18,.08)', sustain: 'rgba(10,99,214,.22)' };
+}
+
+export function TabView(p: TabViewProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const propsRef = useRef(p);
+  propsRef.current = p;
+  const width = LEFT + Math.max(p.duration, 4) * p.pxPerSec + 120;
+
+  // 描画
+  const draw = () => {
+    const sc = scrollRef.current;
+    const cv = canvasRef.current;
+    if (!sc || !cv) return;
+    const { project, pxPerSec, playhead, selectedId, dark, duration } = propsRef.current;
+    const col = palette(dark);
+    const dpr = window.devicePixelRatio || 1;
+    const W = sc.clientWidth;
+    const H = TAB_HEIGHT;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+      cv.style.width = W + 'px';
+      cv.style.height = H + 'px';
+    }
+    const g = cv.getContext('2d')!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const x0 = sc.scrollLeft;
+    const tAt = (x: number) => (x + x0 - LEFT) / pxPerSec;
+    const xOf = (t: number) => LEFT + t * pxPerSec - x0;
+    const yOf = (s: number) => HEAD + PAD + (s - 1) * GAP;
+    const tMin = tAt(0) - 1;
+    const tMax = tAt(W) + 1;
+
+    g.fillStyle = col.bg;
+    g.fillRect(0, 0, W, H);
+    g.fillStyle = col.head;
+    g.fillRect(0, 0, W, HEAD);
+
+    // 解析範囲
+    if (project.range && (project.range.start > 0.05 || project.range.end < duration - 0.05)) {
+      g.fillStyle = col.range;
+      g.fillRect(xOf(project.range.start), HEAD, (project.range.end - project.range.start) * pxPerSec, H - HEAD);
+    }
+
+    // 拍・小節線
+    // BPM は常に「4分音符が1分に何回」。1小節 = 分子 × (4 / 分母) 拍
+    const beat = 60 / project.bpm;
+    const perBarQ = (project.timeSig[0] * 4) / project.timeSig[1];
+    const sub = project.timeSig[1] === 8 ? 0.5 : 1; // 8分の拍子は8分音符ごとに薄い線
+    const perBar = Math.round(perBarQ / sub);
+    const step = beat * sub;
+    const firstBeat = Math.floor((tMin - project.offset) / step);
+    const lastBeat = Math.ceil((tMax - project.offset) / step);
+    if (step * pxPerSec > 6) {
+      for (let b = firstBeat; b <= lastBeat; b++) {
+        const t = project.offset + b * step;
+        const x = xOf(t);
+        const isBar = ((b % perBar) + perBar) % perBar === 0;
+        g.strokeStyle = isBar ? col.bar : col.line;
+        g.globalAlpha = isBar ? 1 : 0.25;
+        g.lineWidth = isBar ? 1.4 : 1;
+        g.beginPath();
+        g.moveTo(x, yOf(1));
+        g.lineTo(x, yOf(6));
+        g.stroke();
+        g.globalAlpha = 1;
+        if (isBar) {
+          const m = Math.floor(b / perBar) + 1;
+          if (m >= 1) {
+            g.fillStyle = col.sub;
+            g.font = '600 11px Figtree, system-ui, sans-serif';
+            g.textAlign = 'left';
+            g.fillText(String(m), x + 3, HEAD - 9);
+          }
+        }
+      }
+    }
+
+    // 弦
+    g.strokeStyle = col.line;
+    g.lineWidth = 1;
+    for (let s = 1; s <= 6; s++) {
+      g.beginPath();
+      g.moveTo(0, yOf(s));
+      g.lineTo(W, yOf(s));
+      g.stroke();
+    }
+
+    // 音の長さ（うすい帯）
+    const visible = project.notes.filter((n) => n.start + n.duration >= tMin && n.start <= tMax);
+    g.fillStyle = col.sustain;
+    for (const n of visible) {
+      const x = xOf(n.start);
+      g.fillRect(x, yOf(n.string) - 2, Math.max(2, n.duration * pxPerSec), 4);
+    }
+    // フレット数字
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    for (const n of visible) {
+      const x = xOf(n.start);
+      const y = yOf(n.string);
+      const label = String(n.fret);
+      g.font = '700 15px Figtree, system-ui, sans-serif';
+      const w = Math.max(14, g.measureText(label).width + 6);
+      const sel = n.id === selectedId;
+      g.fillStyle = sel ? col.sel : col.bg;
+      g.beginPath();
+      g.roundRect ? g.roundRect(x - w / 2, y - 9, w, 18, 5) : g.rect(x - w / 2, y - 9, w, 18);
+      g.fill();
+      g.fillStyle = sel ? '#ffffff' : n.locked ? col.lock : col.text;
+      g.fillText(label, x, y + 1);
+    }
+    g.textBaseline = 'alphabetic';
+
+    // 左端の TAB
+    g.fillStyle = col.bg;
+    g.fillRect(0, HEAD, LEFT - 6, H - HEAD);
+    g.fillStyle = col.text;
+    g.font = '800 13px Figtree, system-ui, sans-serif';
+    g.textAlign = 'center';
+    ['T', 'A', 'B'].forEach((c, i) => g.fillText(c, (LEFT - 6) / 2, yOf(2) + i * 26 + 4));
+
+    // 再生位置
+    const px = xOf(playhead);
+    if (px >= LEFT - 6 && px <= W) {
+      g.strokeStyle = col.play;
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(px, 4);
+      g.lineTo(px, H - 4);
+      g.stroke();
+      g.fillStyle = col.play;
+      g.beginPath();
+      g.moveTo(px - 6, 4);
+      g.lineTo(px + 6, 4);
+      g.lineTo(px, 12);
+      g.fill();
+    }
+  };
+
+  // 再生中は再生位置が画面の3割あたりに来るように自動スクロール
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (sc && p.playing) {
+      const x = LEFT + p.playhead * p.pxPerSec;
+      const target = x - sc.clientWidth * 0.3;
+      if (x < sc.scrollLeft + 40 || x > sc.scrollLeft + sc.clientWidth * 0.75) sc.scrollLeft = Math.max(0, target);
+    }
+    draw();
+  });
+
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const onScroll = () => requestAnimationFrame(draw);
+    sc.addEventListener('scroll', onScroll, { passive: true });
+    const ro = new ResizeObserver(() => draw());
+    ro.observe(sc);
+    return () => {
+      sc.removeEventListener('scroll', onScroll);
+      ro.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // タップ：音符を選ぶ／追加する／時間帯をタップしてその位置へ移動
+  const onPointer = (e: React.PointerEvent) => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const rect = sc.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const { project, pxPerSec } = propsRef.current;
+    const t = (x + sc.scrollLeft - LEFT) / pxPerSec;
+    if (y < HEAD) {
+      p.onSeek(Math.max(0, t));
+      return;
+    }
+    const s = Math.round((y - HEAD - PAD) / GAP) + 1;
+    if (s < 1 || s > 6) return;
+    // 近い音符を探す（指で押しやすいよう、左右22pxまで）
+    let best: TabNote | null = null;
+    let bestD = 22;
+    for (const n of project.notes) {
+      if (n.string !== s) continue;
+      const d = Math.abs((n.start - t) * pxPerSec);
+      if (d < bestD) {
+        bestD = d;
+        best = n;
+      }
+    }
+    if (best) p.onSelect(best.id);
+    else if (p.addMode) p.onAdd(Math.max(0, t), s);
+    else p.onSelect(null);
+  };
+
+  return (
+    <div className="tabview" ref={scrollRef} onPointerUp={onPointer} role="application" aria-label="TAB譜">
+      <canvas ref={canvasRef} className="tabcanvas" />
+      <div style={{ width, height: 1 }} />
+    </div>
+  );
+}
+
+export function scrollToTime(el: HTMLElement | null, t: number, pxPerSec: number) {
+  if (el) el.scrollLeft = Math.max(0, LEFT + t * pxPerSec - el.clientWidth * 0.3);
+}
