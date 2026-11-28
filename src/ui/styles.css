@@ -177,3 +177,13 @@ button.ok{background:var(--blue);border-color:var(--blue);color:#fff}
 .phhandle{position:absolute;top:0;left:0;touch-action:none;cursor:ew-resize;z-index:3}
 .startbtn{flex:none;min-width:52px;padding:0 4px;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;font-size:16px}
 .startbtn small{font-size:10px;color:var(--sub);font-weight:500}
+.timing .tstep{display:grid;grid-template-columns:1fr 1.3fr 1.6fr 1.3fr 1fr;gap:4px}
+.timing .tstep button{padding:0 2px;font-size:13px}
+.timing .tstep .snap{background:var(--soft);border-color:var(--pick)}
+.timing .fine{width:100%;height:34px;accent-color:var(--pick);margin-top:2px}
+.timing .ends{display:flex;justify-content:space-between;font-size:11px;color:var(--sub);margin-top:-4px}
+.foot2{gap:6px;margin-top:8px}
+.foot2 .lbl{margin:0}
+.foot2 .grow{flex:1}
+.foot2 button{min-height:40px;padding:0 12px}
+.timing .fine{height:30px}

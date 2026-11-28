@@ -29,6 +29,14 @@ function fmt(t: number) {
   return `${m}:${s.toFixed(1).padStart(4, '0')}`;
 }
 
+/** 0:03.42 のように 1/100 秒まで */
+function fmt2(t: number) {
+  if (!isFinite(t)) return '0:00.00';
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
+}
+
 type Panel = 'none' | 'library';
 type Listen = 'tab' | 'audio' | 'both';
 type MainTab = 'source' | 'tab' | 'settings' | 'save';
@@ -172,19 +180,31 @@ export default function App() {
     const t0 = c.currentTime + 0.12;
     let idx = notes.findIndex((n) => n.start >= from - 0.001);
     if (idx < 0) idx = notes.length;
-    // TAB の音を少し先まで予約する
+    // TAB の音を少し先まで予約する。
+    // 「両方」のときは原曲の再生位置（a.currentTime）を毎回読み直して合わせる。
+    // 別々の時計のままだと、長く流すほど少しずつずれていくため。
     const schedule = () => {
       if (!useTab) return;
-      const horizon = c.currentTime + 0.35;
+      let songNow: number;
+      let ctxNow = c.currentTime;
+      if (useAudio && a) {
+        if (a.paused || a.readyState < 2) return; // 原曲がまだ鳴り始めていない
+        songNow = a.currentTime;
+        ctxNow = c.currentTime;
+      } else {
+        songNow = from + (ctxNow - t0) * sp;
+      }
+      const horizonSong = songNow + 0.35 * sp;
       while (idx < notes.length) {
         const n = notes[idx];
         if (n.start >= region.end) {
           idx = notes.length;
           break;
         }
-        const t = t0 + (n.start - from) / sp;
-        if (t > horizon) break;
-        pluckAt(c, n.pitch, Math.max(t, c.currentTime), Math.min(n.duration, region.end - n.start + 0.05) / sp, n.velocity);
+        if (n.start > horizonSong) break;
+        const t = ctxNow + (n.start - songNow) / sp;
+        // 原曲側の都合で過ぎてしまった音（0.05秒以上前）は鳴らさずに飛ばす
+        if (t >= ctxNow - 0.05) pluckAt(c, n.pitch, Math.max(t, ctxNow), Math.min(n.duration, region.end - n.start + 0.05) / sp, n.velocity);
         idx++;
       }
     };
@@ -198,7 +218,7 @@ export default function App() {
         } catch {
           /* noop */
         }
-        setTimeout(() => void a.play().catch(() => setMsg('再生できませんでした。もう一度押してください')), useTab ? 120 : 0);
+        void a.play().catch(() => setMsg('再生できませんでした。もう一度押してください'));
       }
     }
     const r = { timer: 0, raf: 0, stop: () => undefined as void };
@@ -207,8 +227,8 @@ export default function App() {
       cancelAnimationFrame(r.raf);
     };
     const tick = () => {
-      // 原曲だけのときは原曲の時計、それ以外は TAB の時計で位置を出す
-      const songT = mode === 'audio' && a ? a.currentTime : from + (c.currentTime - t0) * sp;
+      // 原曲が鳴っているときは原曲の時計、TABだけのときは TAB の時計で位置を出す
+      const songT = useAudio && a ? (a.ended ? region.end + 1 : a.paused ? from : a.currentTime) : from + (c.currentTime - t0) * sp;
       setTime(Math.min(region.end, Math.max(from, songT)));
       if (songT >= region.end - (loopRegion ? 0.01 : -0.3)) {
         if (loopRegion) {
@@ -225,7 +245,7 @@ export default function App() {
       r.raf = requestAnimationFrame(tick);
     };
     schedule();
-    r.timer = window.setInterval(schedule, 60);
+    r.timer = window.setInterval(schedule, 40);
     r.raf = requestAnimationFrame(tick);
     engineRef.current = r;
     setPlaying(true);
@@ -442,6 +462,32 @@ export default function App() {
     });
   const beat = 60 / project.bpm;
   const shift = (dt: number) => editSel((n) => ({ ...n, start: Math.max(0, n.start + dt) }));
+  // 16分音符のマス（拍の1/4）。テンポと「1小節目の頭」から決まる
+  const grid = beat / 4;
+  const gridDev = (t: number) => t - (project.offset + Math.round((t - project.offset) / grid) * grid);
+  /** 選んだ音を、いちばん近い16分音符のマスにぴったり合わせる */
+  const snapSel = () => editSel((n) => ({ ...n, start: Math.max(0, n.start - gridDev(n.start)) }));
+  // スライダーでの微調整：動かしている間は履歴に残さず、指を離したら1回ぶんとして残す
+  const fineRef = useRef<{ id: string; base: number; before: TabNote[] | null } | null>(null);
+  // 指を離している間は、いつも「今の位置」がスライダーの真ん中になる
+  if (selected && (fineRef.current?.id !== selected.id || !fineRef.current.before)) fineRef.current = { id: selected.id, base: selected.start, before: null };
+  const fineMove = (v: number) => {
+    const f = fineRef.current;
+    if (!f || !selected) return;
+    if (!f.before) f.before = project.notes;
+    const start = Math.max(0, f.base + v);
+    setProject((p) => ({ ...p, notes: p.notes.map((n) => (n.id === f.id ? { ...n, start, locked: true } : n)), updatedAt: Date.now() }));
+  };
+  const fineEnd = () => {
+    const f = fineRef.current;
+    if (!f || !f.before) return;
+    const before = f.before;
+    f.before = null;
+    setPast((h) => [...h.slice(-80), before]);
+    setFuture([]);
+    setProject((p) => ({ ...p, notes: p.notes.slice().sort((a, b) => a.start - b.start || a.string - b.string) }));
+    if (selected) pluck(selected.pitch, 0, 0.4, 0.6);
+  };
   const stretch = (dt: number) => editSel((n) => ({ ...n, duration: Math.max(beat / 4, n.duration + dt) }));
   const alternatives = useMemo(() => (selected ? reassignOne(selected, project.notes, project.tuning, project.capo).filter((c) => !(c.string === selected.string && c.fret === selected.fret)).slice(0, 5) : []), [selected, project.notes, project.tuning, project.capo]);
 
@@ -967,32 +1013,61 @@ export default function App() {
               </div>
             </div>
           </div>
-          <div className="ed-row">
-            <div className="grp">
+          <div className="grp timing">
+            <div className="row between">
               <span className="lbl">タイミング</span>
-              <div className="stepper">
-                <button onClick={() => shift(-beat / 4)}>◀ 早く</button>
-                <button onClick={() => shift(beat / 4)}>遅く ▶</button>
-              </div>
+              <span className="tnum small">
+                {fmt2(selected.start)}・マスから{gridDev(selected.start) >= 0 ? '+' : '−'}
+                {Math.round(Math.abs(gridDev(selected.start)) * 1000)}ms
+              </span>
             </div>
-            <div className="grp">
-              <span className="lbl">長さ</span>
-              <div className="stepper">
-                <button onClick={() => stretch(-beat / 4)}>短く</button>
-                <button onClick={() => stretch(beat / 4)}>長く</button>
-              </div>
-            </div>
-          </div>
-          <div className="row between sheetfoot">
-            {isDoubtful(selected) ? (
-              <button className="ok" onClick={() => editSel((n) => ({ ...n }))}>
-                ✓ この音でOK
+            <div className="tstep">
+              <button onClick={() => shift(-beat / 4)} aria-label="1/4拍早く">
+                ◀◀
               </button>
-            ) : (
-              <span className="muted small">{selected.locked ? '青＝手で直した音（決め直しで変わりません）' : ''}</span>
+              <button onClick={() => shift(-beat / 16)} aria-label="少し早く">
+                ◀ 少し
+              </button>
+              <button className="snap" onClick={snapSel}>
+                拍に合わせる
+              </button>
+              <button onClick={() => shift(beat / 16)} aria-label="少し遅く">
+                少し ▶
+              </button>
+              <button onClick={() => shift(beat / 4)} aria-label="1/4拍遅く">
+                ▶▶
+              </button>
+            </div>
+            <input
+              className="fine"
+              type="range"
+              min={-beat / 4}
+              max={beat / 4}
+              step={0.005}
+              value={Math.max(-beat / 4, Math.min(beat / 4, selected.start - (fineRef.current?.base ?? selected.start)))}
+              onChange={(e) => fineMove(+e.target.value)}
+              onPointerUp={fineEnd}
+              onTouchEnd={fineEnd}
+              onKeyUp={fineEnd}
+              aria-label="タイミングの微調整（指でなめらかに動かす）"
+            />
+          </div>
+          <div className="row foot2">
+            <span className="lbl">長さ</span>
+            <button className="small" onClick={() => stretch(-beat / 4)}>
+              短く
+            </button>
+            <button className="small" onClick={() => stretch(beat / 4)}>
+              長く
+            </button>
+            <span className="grow" />
+            {isDoubtful(selected) && (
+              <button className="ok small" onClick={() => editSel((n) => ({ ...n }))}>
+                ✓ OK
+              </button>
             )}
-            <button className="danger" onClick={() => editSel(() => null)}>
-              この音を消す
+            <button className="danger small" onClick={() => editSel(() => null)}>
+              消す
             </button>
           </div>
         </div>
