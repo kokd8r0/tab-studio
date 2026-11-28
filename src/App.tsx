@@ -226,6 +226,29 @@ export default function App() {
   };
   const startTabRef = useRef(startTab);
   startTabRef.current = startTab;
+  // 最初から：原曲と重ねるときは曲の0秒から、TABだけのときは最初の音の少し前から
+  // （くり返しで範囲を決めているときは、その範囲の頭から）
+  const playTabFromStart = () => {
+    if (tabRef.current) stopTab();
+    const partial = project.range && (project.range.start > 0.05 || project.range.end < duration - 0.05);
+    let from = 0;
+    if (loop && partial) from = project.range!.start;
+    else if (!(withAudio && audioUrl) && project.notes.length) from = Math.max(0, Math.min(...project.notes.map((n) => n.start)) - 0.3);
+    setTime(from);
+    startTab(from);
+  };
+  const playAudioFromStart = async () => {
+    if (tabRef.current) stopTab();
+    seek(0);
+    const a = audioRef.current;
+    if (a && a.paused) {
+      try {
+        await a.play();
+      } catch {
+        setMsg('再生できませんでした。もう一度押してください');
+      }
+    }
+  };
   const toggleTab = () => {
     if (tabRef.current) stopTab();
     else startTab(time);
@@ -561,6 +584,9 @@ export default function App() {
               onTimeUpdate={(e) => !playing && setTime(e.currentTarget.currentTime)}
             />
             <div className="player">
+              <button className="ghost icon tostart" onClick={() => void playAudioFromStart()} aria-label="最初から再生" title="最初から再生">
+                ⏮
+              </button>
               <button className="play" onClick={() => void togglePlay()} aria-label={playing ? '一時停止' : '再生'}>
                 {playing ? '❚❚' : '▶'}
               </button>
@@ -660,6 +686,9 @@ export default function App() {
         <div className="tabplay">
           <button className={tabPlaying ? 'tabbtn on' : 'tabbtn'} onClick={toggleTab} disabled={!project.notes.length}>
             {tabPlaying ? '❚❚ 止める' : '▶ TABを再生'}
+          </button>
+          <button className="tostartbtn" onClick={playTabFromStart} disabled={!project.notes.length}>
+            ⏮ 最初から
           </button>
           <div className="speeds" role="group" aria-label="速さ">
             {[0.5, 0.75, 1].map((v) => (

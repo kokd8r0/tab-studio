@@ -88,3 +88,5 @@ code{background:var(--soft);padding:1px 5px;border-radius:5px;font-size:14px}
 .speeds{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .speeds button{border:0;border-radius:0;min-width:62px;padding:0 10px;font:700 15px Figtree,sans-serif}
 .speeds button.on{background:var(--soft);color:var(--pick)}
+.tostart{flex:none;font-size:18px}
+.tostartbtn{font-size:16px}
