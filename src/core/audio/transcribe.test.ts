@@ -4,7 +4,8 @@
 // 重いテストなので、環境変数 SKIP_SLOW=1 を付けると飛ばせる:
 //   SKIP_SLOW=1 npx vitest run src/core/audio
 import { describe, expect, it } from 'vitest';
-import { transcribe } from './transcribe';
+import { analyzeRaw, notesFromRaw, transcribe } from './transcribe';
+import { noteConfidence } from './confidence';
 
 const SR = 22050;
 
@@ -115,7 +116,44 @@ describe('transcribe (Basic Pitch, Node CPU)', () => {
     120_000,
   );
 
+  slow(
+    '同じ音を4回弾き直しても既定設定で4つとも残る／analyzeRaw → notesFromRaw は transcribe と同じ',
+    async () => {
+      const audio = new Float32Array(Math.floor(SR * 3.2));
+      // A3 を 0.3 秒おきに4回（同じ弦で弾き直す＝前の音はそこで止まる）、そのあと E2 + A3 を同時に
+      for (let i = 0; i < 4; i++) pluck(audio, 57, 0.2 + i * 0.3, 0.3, i === 0 ? 0.3 : 0.2);
+      pluck(audio, 40, 1.8, 1.2, 0.3);
+      pluck(audio, 57, 1.8, 1.2, 0.2);
+
+      const raw = await analyzeRaw(audio, { backend: 'cpu' });
+      expect(raw.frames.length).toBe(Math.floor(audio.length / 256));
+      expect(raw.frames[0]).toHaveLength(88);
+      const notes = notesFromRaw(raw, {}, 0);
+      console.log(
+        '[repeat] ' + notes.map((n) => `${n.pitch}@${n.start.toFixed(2)} v=${n.velocity.toFixed(2)} c=${noteConfidence(n).toFixed(2)}`).join(', '),
+      );
+      for (let i = 0; i < 4; i++) {
+        const t = 0.2 + i * 0.3;
+        expect(notes.some((n) => n.pitch === 57 && Math.abs(n.start - t) < 0.05)).toBe(true);
+      }
+      expect(notes.some((n) => n.pitch === 40 && Math.abs(n.start - 1.8) < 0.05)).toBe(true);
+      expect(notes.some((n) => n.pitch === 57 && Math.abs(n.start - 1.8) < 0.05)).toBe(true);
+      for (const n of notes) {
+        const c = noteConfidence(n);
+        expect(c).toBeGreaterThanOrEqual(0);
+        expect(c).toBeLessThanOrEqual(1);
+      }
+
+      // transcribe（AIをもう1回回す）と同じ結果（ID 以外）
+      const again = await transcribe(audio, { backend: 'cpu' });
+      const strip = (ns: typeof notes) => ns.map(({ id: _id, ...rest }) => rest);
+      expect(strip(again)).toEqual(strip(notes));
+    },
+    180_000,
+  );
+
   it('空の音なら空の結果（モデルを読まない）', async () => {
     expect(await transcribe(new Float32Array(0), { backend: 'cpu' })).toEqual([]);
+    expect(await analyzeRaw(new Float32Array(0), { backend: 'cpu' })).toEqual({ frames: [], onsets: [], contours: [] });
   });
 });

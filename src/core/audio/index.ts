@@ -14,6 +14,9 @@ export type { AudioBufferLike } from './decode';
 
 export {
   transcribe,
+  analyzeRaw,
+  notesFromRaw,
+  DEFAULT_NOTE_SETTINGS,
   preloadModel,
   disposeModel,
   currentBackend,
@@ -21,7 +24,15 @@ export {
   GUITAR_MIN_PITCH,
   GUITAR_MAX_PITCH,
 } from './transcribe';
-export type { TranscribeRunOptions, TfBackend } from './transcribe';
+export type { TranscribeRunOptions, TfBackend, RawOutput } from './transcribe';
+
+// 音の「確からしさ」（0〜1）。CONFIDENCE_REVIEW_THRESHOLD（0.5）未満を「要確認」にする
+export {
+  noteConfidence,
+  scoreConfidence,
+  CONFIDENCE_REVIEW_THRESHOLD,
+  CONFIDENCE_DOUBTFUL_THRESHOLD,
+} from './confidence';
 
 export { importMidi } from './midi';
 export type { ImportedMidi, ImportedMidiTrack } from './midi';

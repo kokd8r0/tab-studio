@@ -5,9 +5,14 @@
 //   1. AIモデルを読み込む（初回だけ。2回目以降は使い回す）
 //   2. 音を約2秒ずつの区切り（少しずつ重ねて）に分けて AI に通す
 //      → 1フレーム（約11.6ミリ秒）ごとに「各音程が鳴っている確率」「音の出だしの確率」が出てくる
-//   3. 確率の表を Basic Pitch の後処理（outputToNotesPoly など）で「音符のリスト」にまとめる
-//   4. このアプリの NoteEvent の形（秒・MIDI番号・強さ0〜1・ID）に直し、短すぎる音や
-//      ギターで弾けない高さの音を捨てる
+//   3. 確率の表を「音符のリスト」にまとめる（postprocess.ts。Basic Pitch の outputToNotesPoly と同じ計算で約100倍速い）
+//   4. ゴースト（鳴り続け・倍音のニセの音）を控えめに取り除く（ghosts.ts）
+//   5. このアプリの NoteEvent の形（秒・MIDI番号・強さ0〜1・ID）に直し、短すぎる音や
+//      ギターで弾けない高さの音を捨てる。確からしさ（confidence.ts）も計算しておく
+//
+// ■ 1〜2（重い）は analyzeRaw、3〜5（一瞬）は notesFromRaw。transcribe は両方を続けて呼ぶだけ。
+//   analyzeRaw の結果（RawOutput）をとっておけば、しきい値のスライダーを動かすたびに
+//   notesFromRaw だけ呼び直せばよい（AIを回し直さなくてよい）。
 //
 // ■ 解析の長さの目安: 1回あたり 最大90秒（MAX_ANALYSIS_SECONDS）。
 //   iPhone はメモリが少なく、長い音を一度に解析すると Safari ごと落ちることがある。
@@ -21,6 +26,11 @@
 import type { GraphModel, Tensor, Tensor2D, Tensor3D } from '@tensorflow/tfjs';
 import type { NoteEvent, Progress, TranscribeOptions } from '../types';
 import { newNoteId } from './ids';
+import { ANNOTATIONS_FPS, extractNoteFrames, frameToTime, type RawOutput } from './postprocess';
+import { removeGhostNotes } from './ghosts';
+import { rememberFeatures, type NoteFeatures } from './confidence';
+
+export type { RawOutput } from './postprocess';
 
 /** 1回の解析でおすすめする最大の長さ（秒）。これ以上はメモリ不足で落ちる危険が増える */
 export const MAX_ANALYSIS_SECONDS = 90;
@@ -43,6 +53,50 @@ export interface TranscribeRunOptions extends TranscribeOptions {
    * テスト（Node）では 'cpu' を指定する。
    */
   backend?: TfBackend;
+  /**
+   * 「確率が急に上がった所」も音の出だしとみなす（Basic Pitch の inferOnsets）。
+   * true だと弱い出だしも拾えるが、鳴り続けの弦に「ニセの弾き直し」が出やすい。既定は DEFAULT_NOTE_SETTINGS を参照
+   */
+  inferOnsets?: boolean;
+  /** 出だしが見つからなかった残りのエネルギーからも音を作る（Basic Pitch の melodiaTrick）。既定は DEFAULT_NOTE_SETTINGS */
+  melodiaTrick?: boolean;
+  /** 確率が下がっても何フレーム（1フレーム≒11.6ミリ秒）までは同じ音が続いているとみなすか。既定 11 */
+  energyTolerance?: number;
+  /** ゴースト（鳴り続け・倍音などのニセの音）を取り除く（removeGhostNotes）。既定は DEFAULT_NOTE_SETTINGS */
+  removeGhosts?: boolean;
+}
+
+/**
+ * 設定を省略したときの値（評価スクリプト scripts/eval-transcribe.ts の結果で決めた）。
+ * ・inferOnsets / melodiaTrick は Basic Pitch の既定では true だが、ここでは false。
+ *   ギターは「はじく」楽器なので本物の音にはほぼ必ず出だしがあり、AIの出だし確率で十分拾える。
+ *   true にすると、鳴り続けの弦や残響から「出だしの無いニセの音」が増えた（同音連打・レガートの見逃しは増えなかった）。
+ *   inferOnsets は、出だしの山が平らになって本物の音が消えることもあった。
+ * ・removeGhosts は true（ゴーストを控えめに消す。同音連打は消さないことを確認済み）。
+ */
+export const DEFAULT_NOTE_SETTINGS = {
+  onsetThreshold: 0.5,
+  frameThreshold: 0.3,
+  minNoteMs: 60,
+  guitarRangeOnly: true,
+  inferOnsets: false,
+  melodiaTrick: false,
+  energyTolerance: 11,
+  removeGhosts: true,
+};
+
+function resolveNoteSettings(o: TranscribeRunOptions): typeof DEFAULT_NOTE_SETTINGS {
+  const d = DEFAULT_NOTE_SETTINGS;
+  return {
+    onsetThreshold: o.onsetThreshold ?? d.onsetThreshold,
+    frameThreshold: o.frameThreshold ?? d.frameThreshold,
+    minNoteMs: o.minNoteMs ?? d.minNoteMs,
+    guitarRangeOnly: o.guitarRangeOnly ?? d.guitarRangeOnly,
+    inferOnsets: o.inferOnsets ?? d.inferOnsets,
+    melodiaTrick: o.melodiaTrick ?? d.melodiaTrick,
+    energyTolerance: o.energyTolerance ?? d.energyTolerance,
+    removeGhosts: o.removeGhosts ?? d.removeGhosts,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -50,8 +104,6 @@ export interface TranscribeRunOptions extends TranscribeOptions {
 // ---------------------------------------------------------------------------
 const AUDIO_SAMPLE_RATE = 22050;
 const FFT_HOP = 256;
-/** 1秒あたりのフレーム数（= 86） */
-const ANNOTATIONS_FPS = Math.floor(AUDIO_SAMPLE_RATE / FFT_HOP);
 /** AIに1回で渡す音の長さ（約2秒ぶんのサンプル数） */
 const AUDIO_N_SAMPLES = AUDIO_SAMPLE_RATE * 2 - FFT_HOP;
 const N_OVERLAPPING_FRAMES = 30;
@@ -214,7 +266,7 @@ async function runModel(
   audio: Float32Array,
   onRatio: (r: number) => void,
   signal?: AbortSignal,
-): Promise<{ frames: number[][]; onsets: number[][]; contours: number[][] }> {
+): Promise<RawOutput> {
   const { tf, model } = l;
   // 先頭に「重なり半分」の無音を足し、約2秒ずつ（重ねながら）区切る → [区切りの数, 43844, 1]
   const framed = tf.tidy(() => {
@@ -280,7 +332,88 @@ async function runModel(
 // ---------------------------------------------------------------------------
 
 /**
- * モノラル 22050Hz の音から音符を検出する。
+ * ① AI に音を通して「確率の表」（RawOutput）だけを作る（重い。約1〜2秒/音1秒）。
+ * 結果をとっておけば、しきい値やゴースト除去を変えて notesFromRaw で何度でも作り直せる（一瞬）。
+ *
+ * @param samples22050 toMono22050() で作った音
+ * @param opts 使うのは opts.backend だけ
+ * @param onProgress 進み具合（0〜1）と説明文
+ * @param signal 中止用。中止すると name = 'AbortError' のエラー
+ */
+export async function analyzeRaw(
+  samples22050: Float32Array,
+  opts: Pick<TranscribeRunOptions, 'backend'> = {},
+  onProgress?: Progress,
+  signal?: AbortSignal,
+): Promise<RawOutput> {
+  const backend = opts.backend ?? 'auto';
+  if (signal?.aborted) throw abortError();
+  if (samples22050.length === 0) {
+    onProgress?.(1, '完了');
+    return { frames: [], onsets: [], contours: [] };
+  }
+  // 進み具合の配分: モデル準備 0〜11%、AI解析 11〜100%
+  const l = await getLoaded(backend, (r, label) => onProgress?.(r * 0.11, label));
+  if (signal?.aborted) throw abortError();
+  const raw = await runModel(l, samples22050, (r) => onProgress?.(0.11 + r * 0.89, '音を解析中'), signal);
+  if (signal?.aborted) throw abortError();
+  return raw;
+}
+
+/**
+ * ② 確率の表 → 音符（NoteEvent）。軽い計算だけ（AIは使わない）なので、設定を変えて何度呼んでもよい。
+ *
+ * @param raw analyzeRaw の結果
+ * @param opts しきい値・ゴースト除去など（backend は使わない）
+ * @param timeOffset 結果の時刻に足す秒（切り出した範囲の開始秒）。省略時は opts.timeOffset、それも無ければ 0
+ * @returns 発音時刻の早い順に並んだ NoteEvent の配列（呼ぶたびに新しい ID）
+ */
+export function notesFromRaw(raw: RawOutput, opts: TranscribeRunOptions = {}, timeOffset?: number): NoteEvent[] {
+  const s = resolveNoteSettings(opts);
+  const offset = timeOffset ?? opts.timeOffset ?? 0;
+  if (raw.frames.length === 0) return [];
+
+  // 最短の長さ（ミリ秒）をフレーム数に直す（1フレーム ≒ 11.6ミリ秒）
+  const minNoteFrames = Math.max(1, Math.floor((s.minNoteMs / 1000) * ANNOTATIONS_FPS));
+  // 確率の表 → 音符（フレーム単位）。Basic Pitch の outputToNotesPoly と同じ計算
+  let fnotes = extractNoteFrames(raw.frames, raw.onsets, {
+    onsetThresh: s.onsetThreshold,
+    frameThresh: s.frameThreshold,
+    minNoteLen: minNoteFrames,
+    inferOnsets: s.inferOnsets,
+    melodiaTrick: s.melodiaTrick,
+    energyTolerance: s.energyTolerance,
+  });
+  if (s.guitarRangeOnly) {
+    fnotes = fnotes.filter((n) => n.pitchMidi >= GUITAR_MIN_PITCH && n.pitchMidi <= GUITAR_MAX_PITCH);
+  }
+  if (s.removeGhosts) fnotes = removeGhostNotes(fnotes, raw, { frameThresh: s.frameThreshold });
+
+  // フレーム単位の誤差（半フレーム）までは許して、最短の長さで絞る
+  const minDur = s.minNoteMs / 1000 - 0.5 / ANNOTATIONS_FPS;
+  const out: NoteEvent[] = [];
+  const feats: NoteFeatures[] = [];
+  for (const n of fnotes) {
+    const start = frameToTime(n.startFrame);
+    const duration = frameToTime(n.startFrame + n.durationFrames) - start;
+    if (duration < minDur) continue;
+    const ev: NoteEvent = {
+      id: newNoteId('n'),
+      pitch: n.pitchMidi,
+      start: Math.max(0, start) + offset,
+      duration,
+      velocity: Math.max(0, Math.min(1, n.amplitude)),
+    };
+    out.push(ev);
+    feats.push({ id: ev.id, onsetPeak: n.onsetPeak, source: n.source });
+  }
+  out.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+  rememberFeatures(feats, out);
+  return out;
+}
+
+/**
+ * モノラル 22050Hz の音から音符を検出する（= analyzeRaw → notesFromRaw）。
  *
  * @param samples22050 toMono22050() で作った音（最大 MAX_ANALYSIS_SECONDS 秒くらいまで推奨）
  * @param opts しきい値など。opts.timeOffset に切り出し開始秒を入れると、結果が「音源の先頭からの秒」になる
@@ -297,57 +430,17 @@ export async function transcribe(
   signal?: AbortSignal,
   timeOffset?: number,
 ): Promise<NoteEvent[]> {
-  const onsetThreshold = opts.onsetThreshold ?? 0.5;
-  const frameThreshold = opts.frameThreshold ?? 0.3;
-  const minNoteMs = opts.minNoteMs ?? 60;
-  const guitarRangeOnly = opts.guitarRangeOnly ?? true;
-  const offset = timeOffset ?? opts.timeOffset ?? 0;
-  const backend = opts.backend ?? 'auto';
-
   if (signal?.aborted) throw abortError();
   if (samples22050.length === 0) {
     onProgress?.(1, '完了');
     return [];
   }
-
-  // 進み具合の配分: モデル準備 0〜10%、AI解析 10〜90%、音符にまとめる 90〜100%
-  const l = await getLoaded(backend, (r, label) => onProgress?.(r * 0.1, label));
-  if (signal?.aborted) throw abortError();
-
-  const { frames, onsets, contours } = await runModel(
-    l,
-    samples22050,
-    (r) => onProgress?.(0.1 + r * 0.8, '音を解析中'),
-    signal,
-  );
-  if (signal?.aborted) throw abortError();
+  // 進み具合の配分: モデル準備＋AI解析 0〜90%、音符にまとめる 90〜100%
+  const raw = await analyzeRaw(samples22050, opts, (r, label) => onProgress?.(r * 0.9, label), signal);
   onProgress?.(0.9, '音符にまとめ中');
   await yieldToBrowser();
-
-  const { outputToNotesPoly, addPitchBendsToNoteEvents, noteFramesToTime } = l.bp;
-  // 最短の長さ（ミリ秒）をフレーム数に直す（1フレーム ≒ 11.6ミリ秒）
-  const minNoteFrames = Math.max(1, Math.floor((minNoteMs / 1000) * (AUDIO_SAMPLE_RATE / FFT_HOP)));
-  // 確率の表 → 音符（フレーム単位）。onsetThreshold/frameThreshold は Basic Pitch のしきい値そのもの
-  const noteFrames = outputToNotesPoly(frames, onsets, onsetThreshold, frameThreshold, minNoteFrames);
-  // 細かい音程の揺れ（チョーキングなど）を付ける → フレームを秒に直す
-  const timed = noteFramesToTime(addPitchBendsToNoteEvents(contours, noteFrames));
-
-  // フレーム単位の誤差（半フレーム）までは許して、最短の長さで絞る
-  const minDur = minNoteMs / 1000 - 0.5 / ANNOTATIONS_FPS;
-  const out: NoteEvent[] = [];
-  for (const n of timed) {
-    const pitch = Math.round(n.pitchMidi);
-    if (n.durationSeconds < minDur) continue;
-    if (guitarRangeOnly && (pitch < GUITAR_MIN_PITCH || pitch > GUITAR_MAX_PITCH)) continue;
-    out.push({
-      id: newNoteId('n'),
-      pitch,
-      start: Math.max(0, n.startTimeSeconds) + offset,
-      duration: n.durationSeconds,
-      velocity: Math.max(0, Math.min(1, n.amplitude)),
-    });
-  }
-  out.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+  if (signal?.aborted) throw abortError();
+  const out = notesFromRaw(raw, opts, timeOffset);
   onProgress?.(1, '完了');
   return out;
 }

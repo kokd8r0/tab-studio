@@ -146,6 +146,7 @@ export function parseProject(text: string): Project {
         fret: n.fret as number,
       };
       if (n.locked === true) note.locked = true;
+      if (isNum(n.confidence)) note.confidence = Math.min(1, Math.max(0, n.confidence));
       notes.push(note);
     });
   }

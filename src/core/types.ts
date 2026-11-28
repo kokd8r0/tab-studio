@@ -12,6 +12,8 @@ export interface NoteEvent {
   duration: number;
   /** 強さ 0〜1 */
   velocity: number;
+  /** AIがどのくらい自信を持っているか 0〜1（解析した音だけ。0.5未満は「要確認」） */
+  confidence?: number;
 }
 
 /** 弦・フレットが割り当てられた音 */

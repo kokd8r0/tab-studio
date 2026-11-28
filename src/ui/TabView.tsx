@@ -13,21 +13,27 @@ export interface TabViewProps {
   selectedId: string | null;
   addMode: boolean;
   dark: boolean;
+  /** AIの自信がない音か */
+  isDoubtful?: (n: TabNote) => boolean;
+  /** くり返し練習の範囲（秒） */
+  loop?: { start: number; end: number } | null;
+  /** ここへスクロールしてほしい時刻（k が変わるたびに動く） */
+  focusTime?: { t: number; k: number } | null;
   onSelect: (id: string | null) => void;
   onAdd: (time: number, string: number) => void;
   onSeek: (time: number) => void;
 }
 
 const HEAD = 30; // 上の時間・小節番号の帯
-const GAP = 30; // 弦と弦の間隔
+const GAP = 32; // 弦と弦の間隔
 const PAD = 18;
 export const TAB_HEIGHT = HEAD + GAP * 5 + PAD * 2 + 4;
 const LEFT = 46; // 左端の「TAB」表示ぶん
 
 function palette(dark: boolean) {
   return dark
-    ? { bg: '#151a22', line: '#5b6576', text: '#f2f4f8', sub: '#9aa4b5', bar: '#7c879a', head: '#1d2430', play: '#ff7a45', sel: '#ff7a45', lock: '#6cb2ff', range: 'rgba(255,122,69,.10)', sustain: 'rgba(108,178,255,.35)' }
-    : { bg: '#ffffff', line: '#9aa3b2', text: '#11151c', sub: '#5d6676', bar: '#3a4250', head: '#f3f5f9', play: '#ff4d12', sel: '#ff4d12', lock: '#0a63d6', range: 'rgba(255,77,18,.08)', sustain: 'rgba(10,99,214,.22)' };
+    ? { bg: '#151a22', line: '#5b6576', text: '#f2f4f8', sub: '#9aa4b5', bar: '#7c879a', head: '#1d2430', play: '#ff7a45', sel: '#ff7a45', lock: '#6cb2ff', range: 'rgba(255,122,69,.10)', sustain: 'rgba(108,178,255,.35)', doubt: '#ff6b7a', loop: 'rgba(108,178,255,.12)', loopEdge: '#6cb2ff' }
+    : { bg: '#ffffff', line: '#9aa3b2', text: '#11151c', sub: '#5d6676', bar: '#3a4250', head: '#f3f5f9', play: '#ff4d12', sel: '#ff4d12', lock: '#0a63d6', range: 'rgba(255,77,18,.08)', sustain: 'rgba(10,99,214,.22)', doubt: '#e5484d', loop: 'rgba(10,99,214,.07)', loopEdge: '#0a63d6' };
 }
 
 export function TabView(p: TabViewProps) {
@@ -42,7 +48,7 @@ export function TabView(p: TabViewProps) {
     const sc = scrollRef.current;
     const cv = canvasRef.current;
     if (!sc || !cv) return;
-    const { project, pxPerSec, playhead, selectedId, dark, duration, playing } = propsRef.current;
+    const { project, pxPerSec, playhead, selectedId, dark, duration, playing, isDoubtful, loop } = propsRef.current;
     const col = palette(dark);
     const dpr = window.devicePixelRatio || 1;
     const W = sc.clientWidth;
@@ -71,6 +77,17 @@ export function TabView(p: TabViewProps) {
     if (project.range && (project.range.start > 0.05 || project.range.end < duration - 0.05)) {
       g.fillStyle = col.range;
       g.fillRect(xOf(project.range.start), HEAD, (project.range.end - project.range.start) * pxPerSec, H - HEAD);
+    }
+
+    // くり返し練習の範囲（青い帯）
+    if (loop) {
+      const lx = xOf(loop.start);
+      const lw = (loop.end - loop.start) * pxPerSec;
+      g.fillStyle = col.loop;
+      g.fillRect(lx, 0, lw, H);
+      g.fillStyle = col.loopEdge;
+      g.fillRect(lx, 0, 3, HEAD);
+      g.fillRect(lx + lw - 3, 0, 3, HEAD);
     }
 
     // 拍・小節線
@@ -139,7 +156,17 @@ export function TabView(p: TabViewProps) {
       g.beginPath();
       g.roundRect ? g.roundRect(x - w / 2, y - 9, w, 18, 5) : g.rect(x - w / 2, y - 9, w, 18);
       g.fill();
-      g.fillStyle = sel || sounding ? '#ffffff' : n.locked ? col.lock : col.text;
+      // AIの自信がない音は赤い枠
+      if (!sel && !sounding && isDoubtful?.(n)) {
+        g.strokeStyle = col.doubt;
+        g.lineWidth = 2;
+        g.setLineDash([3, 2]);
+        g.beginPath();
+        g.roundRect ? g.roundRect(x - w / 2 - 1, y - 10, w + 2, 20, 6) : g.rect(x - w / 2 - 1, y - 10, w + 2, 20);
+        g.stroke();
+        g.setLineDash([]);
+      }
+      g.fillStyle = sel || sounding ? '#ffffff' : n.locked ? col.lock : isDoubtful?.(n) ? col.doubt : col.text;
       g.fillText(label, x, y + 1);
     }
     g.textBaseline = 'alphabetic';
@@ -180,6 +207,16 @@ export function TabView(p: TabViewProps) {
     }
     draw();
   });
+
+  // 「要確認 ▶」などで指定された時刻へスクロール
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (sc && p.focusTime) {
+      const x = LEFT + p.focusTime.t * p.pxPerSec;
+      if (x < sc.scrollLeft + 60 || x > sc.scrollLeft + sc.clientWidth - 60) sc.scrollLeft = Math.max(0, x - sc.clientWidth * 0.35);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.focusTime?.k]);
 
   useEffect(() => {
     const sc = scrollRef.current;

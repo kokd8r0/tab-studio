@@ -10,7 +10,7 @@ LAYOUT: 1列のカード。手順1〜5を上から。スマホ幅優先
 *{box-sizing:border-box;min-width:0}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Zen Kaku Gothic New","Hiragino Sans",system-ui,sans-serif;overflow-x:clip}
-.app{max-width:960px;margin:0 auto;padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) calc(90px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+.app{max-width:960px;margin:0 auto;padding:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) calc(150px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
 h2{font-size:18px;margin:0;display:flex;align-items:center;gap:8px;font-weight:700}
 .step{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:50% 50% 50% 8px;background:var(--pick);color:var(--pick-ink);font:800 14px Figtree,sans-serif}
 .top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px 12px}
@@ -51,7 +51,6 @@ select,input[type=number]{min-height:44px;border-radius:12px;border:1px solid va
 .progress{position:relative;margin-top:10px;height:34px;border-radius:10px;background:var(--soft);overflow:hidden}
 .progress .bar{position:absolute;inset:0 auto 0 0;background:var(--pick);opacity:.28;transition:width .3s}
 .progress span{position:relative;display:block;padding:6px 10px;font-size:14px;font-weight:700}
-.tabcard{padding-inline:0}.tabcard>.row,.tabcard>p,.tabcard>.editor,.tabcard>.below{margin-inline:14px}
 .tools{gap:4px}
 .tabview{overflow-x:auto;overflow-y:hidden;margin-top:10px;border-block:1px solid var(--line);-webkit-overflow-scrolling:touch;cursor:pointer}
 .tabcanvas{position:sticky;left:0;display:block}
@@ -90,3 +89,86 @@ code{background:var(--soft);padding:1px 5px;border-radius:5px;font-size:14px}
 .speeds button.on{background:var(--soft);color:var(--pick)}
 .tostart{flex:none;font-size:18px}
 .tostartbtn{font-size:16px}
+
+/* ---- 2026-11 画面の作り直し：TAB譜が主役 ---- */
+.top{padding:4px 2px 8px}
+.title{font-size:20px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.chip-s{font:600 12px Figtree,"Zen Kaku Gothic New",sans-serif;color:var(--sub);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:2px 8px;white-space:nowrap}
+.progsteps{list-style:none;display:flex;gap:4px;margin:0 0 10px;padding:0}
+.progsteps li{flex:1}
+.progsteps button{width:100%;min-height:36px;padding:0 4px;border-radius:10px;font-size:13px;display:flex;align-items:center;justify-content:center;gap:5px;color:var(--sub)}
+.progsteps .dot{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--line);color:var(--ink);font:800 11px Figtree,sans-serif}
+.progsteps li.done button{color:var(--ink);border-color:var(--pick)}
+.progsteps li.done .dot{background:var(--pick);color:var(--pick-ink)}
+.pane{animation:fade .18s ease-out}
+@keyframes fade{from{opacity:.4;transform:translateY(4px)}to{opacity:1;transform:none}}
+.tabbar-top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-bottom:6px}
+.tools{gap:4px;flex-wrap:wrap}
+.tabwrap{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.tabwrap .tabview{margin-top:0;border-block:0}
+.doubt{border-color:#e5484d;color:#e5484d;background:transparent}
+:root[data-theme=dark] .doubt{border-color:#ff6b7a;color:#ff6b7a}
+.hint{margin:6px 2px 0}
+.legend{font-weight:700}.legend.blue{color:var(--blue)}.legend.red{color:#e5484d}
+.empty{text-align:center;padding:14px 8px}
+.empty p{margin:6px 0}
+.practice{margin-top:10px}
+.switch{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;min-height:44px}
+.switch input{width:22px;height:22px;accent-color:var(--blue)}
+.loopbox{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px 14px;margin-top:6px}
+.loopbox.off{opacity:.55}
+.barpick{display:flex;flex-direction:column}
+.stepper2{display:flex;align-items:center;gap:6px}
+.stepper2 button{width:44px;padding:0}
+.stepper2 b{min-width:58px;text-align:center;font:800 16px Figtree,"Zen Kaku Gothic New",sans-serif}
+.sliders .ends{display:flex;justify-content:space-between;font-size:12px;color:var(--sub);margin-top:-2px}
+/* 下から出る編集パネル */
+.editsheet{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(132px + env(safe-area-inset-bottom));width:min(940px,calc(100% - 16px));max-height:52vh;overflow:auto;background:var(--card);border:2px solid var(--pick);border-radius:18px;padding:12px 14px;z-index:15;box-shadow:0 -8px 28px rgba(17,21,28,.16);animation:up .18s ease-out}
+@keyframes up{from{transform:translate(-50%,16px);opacity:.3}to{transform:translate(-50%,0);opacity:1}}
+.editsheet .grid2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.alts{gap:6px;margin-top:6px}.alts .lbl{width:100%;margin:0}
+.sheetfoot{margin-top:10px}
+button.ok{background:var(--blue);border-color:var(--blue);color:#fff}
+/* 下に固定の再生バーとタブ */
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--card);border-top:1px solid var(--line);box-shadow:0 -6px 20px rgba(17,21,28,.07);padding-bottom:env(safe-area-inset-bottom)}
+.transport{max-width:960px;margin:0 auto;display:flex;align-items:center;gap:6px;padding:8px 10px 6px}
+.transport .play{width:50px;height:50px;flex:none}
+.transport .play.on{background:var(--ink);color:var(--card)}
+.tinfo{display:flex;flex-direction:column;min-width:0;flex:1}
+.tinfo .tnum{color:var(--ink);font-size:13px}
+.tinfo .sub{color:var(--sub);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;flex:none}
+.seg button{border:0;border-radius:0;min-width:46px;padding:0 8px;font-size:14px}
+.seg button.on{background:var(--pick);color:var(--pick-ink)}
+.speedbtn{flex:none;min-width:58px;padding:0 6px;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;font:800 15px Figtree,sans-serif}
+.speedbtn small{font:500 10px "Zen Kaku Gothic New",sans-serif;color:var(--sub)}
+.tabs{max-width:960px;margin:0 auto;display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line)}
+.tabs button{border:0;border-radius:0;background:transparent;min-height:46px;font-size:14px;color:var(--sub);position:relative}
+.tabs button.on{color:var(--pick)}
+.tabs button.on::after{content:"";position:absolute;left:28%;right:28%;top:0;height:3px;border-radius:0 0 3px 3px;background:var(--pick)}
+.toast{bottom:calc(140px + env(safe-area-inset-bottom))}
+@media (max-width:420px){.title{font-size:18px}.seg button{min-width:42px;padding:0 6px;font-size:13px}.transport{gap:5px;padding-inline:8px}}
+@media (prefers-reduced-motion:reduce){.pane,.editsheet{animation:none}}
+.brand>svg{flex:none}
+.tinfo .tnum{font-size:15px;font-weight:800}
+.ed-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:10px}
+.editsheet{padding:10px 12px;max-height:none}
+.editsheet .grp{margin-top:6px}
+.editsheet .lbl{margin-bottom:2px;font-size:12px}
+.editsheet button{min-height:40px}
+.editsheet .stepper{gap:4px}
+.editsheet .stepper button{padding:0 4px;font-size:14px}
+.editsheet .stepper input{min-height:40px;padding:0 2px;font-size:17px}
+.editsheet .strings{gap:3px}
+.editsheet .big{font-size:18px}
+.editsheet .icon{width:40px}
+.editsheet .alts{flex-wrap:nowrap;overflow-x:auto;margin-top:4px;padding-bottom:2px}
+.editsheet .alts .lbl{width:auto;white-space:nowrap;align-self:center;margin:0}
+.editsheet .alts .chip{flex:none;min-height:34px}
+.editsheet .sheetfoot{margin-top:8px}
+.editsheet .stepper input{flex:none;width:56px}
+.editsheet .stepper button{flex:1}
+.topnav button{min-height:40px}
+.topnav .small{font-size:13px;padding:0 10px}
+.rebuild{width:100%;margin-top:8px;background:var(--soft);border-color:var(--pick);color:var(--ink)}
