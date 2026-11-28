@@ -22,6 +22,10 @@ export interface TabViewProps {
   onSelect: (id: string | null) => void;
   onAdd: (time: number, string: number) => void;
   onSeek: (time: number) => void;
+  /** オレンジの線（再生位置）をつかんだ／動かした／離した */
+  onScrubStart?: () => void;
+  onScrub?: (time: number) => void;
+  onScrubEnd?: (time: number) => void;
 }
 
 const HEAD = 30; // 上の時間・小節番号の帯
@@ -29,6 +33,7 @@ const GAP = 32; // 弦と弦の間隔
 const PAD = 18;
 export const TAB_HEIGHT = HEAD + GAP * 5 + PAD * 2 + 4;
 const LEFT = 46; // 左端の「TAB」表示ぶん
+const HANDLE_W = 36; // オレンジの線をつかめる幅
 
 function palette(dark: boolean) {
   return dark
@@ -39,6 +44,7 @@ function palette(dark: boolean) {
 export function TabView(p: TabViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const handleRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(p);
   propsRef.current = p;
   const width = LEFT + Math.max(p.duration, 4) * p.pxPerSec + 120;
@@ -188,12 +194,25 @@ export function TabView(p: TabViewProps) {
       g.moveTo(px, 4);
       g.lineTo(px, H - 4);
       g.stroke();
+      // つまみ（ここを持って左右に動かせる）
       g.fillStyle = col.play;
       g.beginPath();
-      g.moveTo(px - 6, 4);
-      g.lineTo(px + 6, 4);
-      g.lineTo(px, 12);
+      g.roundRect ? g.roundRect(px - 9, 3, 18, HEAD - 8, 7) : g.rect(px - 9, 3, 18, HEAD - 8);
       g.fill();
+      g.strokeStyle = '#ffffff';
+      g.lineWidth = 1.4;
+      for (const dx of [-3, 0, 3]) {
+        g.beginPath();
+        g.moveTo(px + dx, 9);
+        g.lineTo(px + dx, HEAD - 11);
+        g.stroke();
+      }
+    }
+    const h = handleRef.current;
+    if (h) {
+      const visible = px >= LEFT - 6 && px <= W;
+      h.style.display = visible ? 'block' : 'none';
+      h.style.transform = `translateX(${px - HANDLE_W / 2}px)`;
     }
   };
 
@@ -232,17 +251,23 @@ export function TabView(p: TabViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // タップ：音符を選ぶ／追加する／時間帯をタップしてその位置へ移動
-  const onPointer = (e: React.PointerEvent) => {
+  // 画面上の位置 → 曲の時刻（秒）
+  const timeAtClientX = (clientX: number) => {
+    const sc = scrollRef.current!;
+    const rect = sc.getBoundingClientRect();
+    return Math.max(0, (clientX - rect.left + sc.scrollLeft - LEFT) / propsRef.current.pxPerSec);
+  };
+
+  // タップ：音符を選ぶ／追加する
+  const tapAt = (clientX: number, clientY: number) => {
     const sc = scrollRef.current;
     if (!sc) return;
     const rect = sc.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const y = clientY - rect.top;
     const { project, pxPerSec } = propsRef.current;
-    const t = (x + sc.scrollLeft - LEFT) / pxPerSec;
+    const t = timeAtClientX(clientX);
     if (y < HEAD) {
-      p.onSeek(Math.max(0, t));
+      p.onSeek(t);
       return;
     }
     const s = Math.round((y - HEAD - PAD) / GAP) + 1;
@@ -259,14 +284,57 @@ export function TabView(p: TabViewProps) {
       }
     }
     if (best) p.onSelect(best.id);
-    else if (p.addMode) p.onAdd(Math.max(0, t), s);
+    else if (p.addMode) p.onAdd(t, s);
     else p.onSelect(null);
+  };
+  const onPointer = (e: React.PointerEvent) => tapAt(e.clientX, e.clientY);
+
+  // オレンジの線（または上の小節番号の帯）を指でつかんで動かす
+  const drag = useRef<{ x0: number; moved: boolean; fromHandle: boolean; t: number; edge: number } | null>(null);
+  const onDragDown = (fromHandle: boolean) => (e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const t = fromHandle ? propsRef.current.playhead : timeAtClientX(e.clientX);
+    drag.current = { x0: e.clientX, moved: false, fromHandle, t, edge: 0 };
+    p.onScrubStart?.();
+    if (!fromHandle) p.onScrub?.(t);
+  };
+  const onDragMove = (e: React.PointerEvent) => {
+    const d = drag.current;
+    const sc = scrollRef.current;
+    if (!d || !sc) return;
+    if (Math.abs(e.clientX - d.x0) > 4) d.moved = true;
+    if (!d.moved && d.fromHandle) return;
+    // 端まで持っていったら、TAB譜を少しずつ送る
+    const rect = sc.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x > rect.width - 28) sc.scrollLeft += 10;
+    else if (x < LEFT + 10) sc.scrollLeft = Math.max(0, sc.scrollLeft - 10);
+    d.t = timeAtClientX(e.clientX);
+    p.onScrub?.(d.t);
+  };
+  const onDragUp = (e: React.PointerEvent) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d) return;
+    if (d.fromHandle && !d.moved) {
+      // 線をつかまずにタップしただけ → その下の音符をタップしたことにする
+      p.onScrubEnd?.(propsRef.current.playhead);
+      tapAt(e.clientX, e.clientY);
+      return;
+    }
+    p.onScrubEnd?.(d.t);
   };
 
   return (
-    <div className="tabview" ref={scrollRef} onPointerUp={onPointer} role="application" aria-label="TAB譜">
-      <canvas ref={canvasRef} className="tabcanvas" />
-      <div style={{ width, height: 1 }} />
+    <div className="tabview-wrap">
+      <div className="tabview" ref={scrollRef} onPointerUp={onPointer} role="application" aria-label="TAB譜">
+        <canvas ref={canvasRef} className="tabcanvas" />
+        <div style={{ width, height: 1 }} />
+      </div>
+      <div className="scrubband" style={{ height: HEAD }} onPointerDown={onDragDown(false)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置の帯（タップ・ドラッグで移動）" />
+      <div ref={handleRef} className="phhandle" style={{ width: HANDLE_W, height: TAB_HEIGHT }} onPointerDown={onDragDown(true)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置（つかんで動かす）" />
     </div>
   );
 }

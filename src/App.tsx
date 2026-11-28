@@ -248,13 +248,35 @@ export default function App() {
     setTime(from);
     startPlayback(from);
   };
+  const clampTime = (t: number) => Math.max(0, Math.min(Math.max(duration, ...project.notes.map((n) => n.start + n.duration), 0) || t, t));
+  /** 再生位置を動かす。再生中なら、その位置から続けて流す */
   const seek = (t: number) => {
     const was = !!engineRef.current;
     if (was) stopAll();
-    const tt = Math.max(0, Math.min(Math.max(duration, ...project.notes.map((n) => n.start + n.duration), 0) || t, t));
+    const tt = clampTime(t);
     const a = audioRef.current;
     if (a) a.currentTime = Math.min(tt, duration || tt);
     setTime(tt);
+    if (was) startRef.current(tt);
+  };
+  // オレンジの線をドラッグ中：再生はいったん止め、離したら（再生中だったなら）そこから流す
+  const scrubWasPlaying = useRef(false);
+  const scrubStart = () => {
+    scrubWasPlaying.current = !!engineRef.current;
+    if (scrubWasPlaying.current) stopAll();
+  };
+  const scrub = (t: number) => {
+    const tt = clampTime(t);
+    setTime(tt);
+    const a = audioRef.current;
+    if (a) a.currentTime = Math.min(tt, duration || tt);
+  };
+  const scrubEnd = (t: number) => {
+    scrub(t);
+    if (scrubWasPlaying.current) {
+      scrubWasPlaying.current = false;
+      startRef.current(clampTime(t));
+    }
   };
   // 設定（聴き方・速さ・くり返し）を変えたら、いったん止める
   useEffect(() => {
@@ -636,7 +658,7 @@ export default function App() {
             </div>
           </div>
           <div className="tabwrap" style={{ minHeight: TAB_HEIGHT }}>
-            <TabView project={project} duration={songLen} pxPerSec={pxPerSec} playhead={time} playing={playing} selectedId={selectedId} addMode={addMode} dark={dark} isDoubtful={isDoubtful} loop={loopRegion} focusTime={focusTime} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} />
+            <TabView project={project} duration={songLen} pxPerSec={pxPerSec} playhead={time} playing={playing} selectedId={selectedId} addMode={addMode} dark={dark} isDoubtful={isDoubtful} loop={loopRegion} focusTime={focusTime} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} onScrubStart={scrubStart} onScrub={scrub} onScrubEnd={scrubEnd} />
           </div>
           {!project.notes.length ? (
             <div className="empty">
@@ -648,7 +670,7 @@ export default function App() {
             </div>
           ) : (
             <p className="hint muted small">
-              数字をタップ＝その音を直す／上の小節番号の帯をタップ＝そこへ移動。<span className="legend blue">青</span>＝手で直した音、<span className="legend red">赤い枠</span>＝AIの自信がない音
+              数字をタップ＝その音を直す／オレンジの線のつまみを左右に動かす（または上の帯をタップ）＝そこから再生。<span className="legend blue">青</span>＝手で直した音、<span className="legend red">赤い枠</span>＝AIの自信がない音
             </p>
           )}
 
@@ -979,8 +1001,9 @@ export default function App() {
       {/* ================= 下に固定の再生バー＋タブ ================= */}
       <div className="dock">
         <div className="transport">
-          <button className="ghost icon" onClick={playFromStart} aria-label="最初から再生" title="最初から再生">
-            ⏮
+          <button className="startbtn" onClick={playFromStart} aria-label="最初から再生">
+            <span>⏮</span>
+            <small>最初から</small>
           </button>
           <button className={playing ? 'play on' : 'play'} onClick={togglePlay} aria-label={playing ? '止める' : '再生'}>
             {playing ? '❚❚' : '▶'}
