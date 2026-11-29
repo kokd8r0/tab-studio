@@ -9,6 +9,9 @@ import { Tuner } from './ui/Tuner';
 import { decodeMono, mixToWav, applyPreset, effectiveGain, asAudioBufferLike, MIX_RATE, type StemTrack, type MixPreset } from './ui/mixer';
 import { chordTimeline, estimateTempoAndOffset } from './core/music';
 import { saveProject, listProjects, deleteProject, saveAudio, loadAudio } from './ui/storage';
+import { ImportSheet } from './ui/ImportSheet';
+import { Onboarding, HelpPage, ONBOARD_KEY } from './ui/Help';
+import type { ImportedScore } from './core/import/types';
 import { saveFile, saveMessage, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -36,9 +39,9 @@ function fmt2(t: number) {
   return `${m}:${s.toFixed(2).padStart(5, '0')}`;
 }
 
-type Panel = 'none' | 'library';
 type Listen = 'tab' | 'audio' | 'both';
-type MainTab = 'source' | 'tab' | 'settings' | 'save';
+type MainTab = 'home' | 'make' | 'play' | 'library';
+type MakeStep = 'load' | 'analyze' | 'edit';
 const STEP_SPEEDS = [0.5, 0.75, 1];
 
 /** AIの自信がない音（要確認）のしきい値。手で直した音・OKした音（locked）は対象外 */
@@ -72,14 +75,41 @@ export default function App() {
   const [stems, setStems] = useState<StemTrack[] | null>(null);
   const [analyzePart, setAnalyzePart] = useState<string>('mix');
   const pendingResume = useRef<number | null>(null);
-  const [tab, setTab] = useState<MainTab>('source');
+  const [tab, setTab] = useState<MainTab>('home');
+  const [step, setStep] = useState<MakeStep>('load');
+  /** 制作の画面へ（step を指定） */
+  const goMake = (st: MakeStep) => {
+    setTab('make');
+    setStep(st);
+  };
+  const goEdit = () => goMake('edit');
+  // 右上の設定・ヘルプ、TAB譜の読み込み、初回案内、編集の「…」メニュー、ミキサー・チューナー
+  const [showSettings, setShowSettings] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [onboard, setOnboard] = useState<boolean>(() => {
+    try {
+      return !localStorage.getItem(ONBOARD_KEY);
+    } catch {
+      return false;
+    }
+  });
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [practiceMore, setPracticeMore] = useState(false);
+  const [showTuner, setShowTuner] = useState(false);
+  const [importChoice, setImportChoice] = useState<null | { score: ImportedScore; name: string }>(null);
   const engineRef = useRef<{ stop: () => void } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(120);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [addMode, setAddMode] = useState(false);
   const [busy, setBusy] = useState<{ ratio: number; label: string } | null>(null);
   const [msg, setMsg] = useState<string>('');
-  const [panel, setPanel] = useState<Panel>('none');
+  useEffect(() => {
+    if (!msg) return;
+    const h = setTimeout(() => setMsg(''), Math.min(9000, 3500 + msg.length * 60));
+    return () => clearTimeout(h);
+  }, [msg]);
   const [library, setLibrary] = useState<Project[]>([]);
   const [sens, setSens] = useState(0.5);
   const [minMs, setMinMs] = useState(60);
@@ -116,7 +146,7 @@ export default function App() {
   const refreshLibrary = useCallback(async () => setLibrary(await listProjects()), []);
   useEffect(() => {
     void refreshLibrary();
-  }, [refreshLibrary, panel]);
+  }, [refreshLibrary, tab]);
 
   // ---- 音符の変更（元に戻せるように履歴を残す） ----
   const commitNotes = useCallback((next: TabNote[]) => {
@@ -386,8 +416,9 @@ export default function App() {
     }
     void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
     if (pkg.tempoBpm && !keepProject) setProject((q) => ({ ...q, bpm: pkg.tempoBpm! }));
+    if (!keepProject) goMake('analyze');
     setMsg(
-      `${tracks.length}つのパートを読み込みました（${tracks.map((t) => t.label).join('・')}）。音量はTABタブの「パートの音量」で変えられます` +
+      `${tracks.length}つのパートを読み込みました（${tracks.map((t) => t.label).join('・')}）。音量は「練習」の「パートの音量」で変えられます` +
         (pkg.trimStartSec ? `。Colabで ${fmt(pkg.trimStartSec)} から切り出した音です` : '') +
         (pkg.warnings.length ? `（注意：${pkg.warnings.join('／')}）` : ''),
     );
@@ -429,7 +460,7 @@ export default function App() {
         setPast([]);
         setFuture([]);
         setMsg(`「${p.title}」を読み込みました（音源は別に読み込んでください）`);
-        setTab('tab');
+        goEdit();
         return;
       }
       if (name.endsWith('.mid') || name.endsWith('.midi')) {
@@ -480,10 +511,67 @@ export default function App() {
       void saveAudio(p.id, src);
       // AIの準備を先に始めておく（解析ボタンを押したときの待ち時間を減らす）
       void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
-      setMsg(decoded ? `動画から音を取り出しました（${fmt(decoded.duration)}）。範囲を決めて「解析する」を押してください` : '音源を読み込みました。範囲を決めて「解析する」を押してください');
+      setMsg(decoded ? `動画から音を取り出しました（${fmt(decoded.duration)}）` : '音源を読み込みました');
+      goMake('analyze');
     } catch (e) {
       setMsg('読み込めませんでした：' + (e instanceof Error ? e.message : String(e)));
     }
+  };
+
+  // ---- TAB譜の読み込み（テキスト・Guitar Pro・MusicXML・写真） ----
+  /** 音源だけ読み込んで、まだTAB譜がないときは、その音源といっしょに使う */
+  const applyImported = (score: ImportedScore, ti: number, name: string) => {
+    const t = score.tracks[ti];
+    const keepAudio = !!audioBlobRef.current && !project.notes.length;
+    const title = score.title || name.replace(/\.[^.]+$/, '');
+    if (!keepAudio) {
+      stopAll();
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      audioBlobRef.current = null;
+      decodedRef.current = null;
+      setAudioUrl(null);
+      setStems(null);
+      setAnalyzePart('mix');
+    }
+    rawRef.current = null;
+    const base = keepAudio ? project : newProject(title);
+    setProject({
+      ...base,
+      title: keepAudio && base.audioName ? base.title : title,
+      artist: score.artist ?? base.artist,
+      instrument: t.instrument,
+      tuning: t.tuning.slice(),
+      capo: t.capo,
+      bpm: score.bpm,
+      timeSig: score.timeSig,
+      offset: 0,
+      range: undefined,
+      notes: t.notes.map((n) => ({ ...n })),
+      updatedAt: Date.now(),
+    });
+    setPast([]);
+    setFuture([]);
+    setSelectedId(null);
+    setImportChoice(null);
+    setShowImport(false);
+    setMsg(`${t.notes.length} 音を読み込みました${keepAudio ? '（今の音源といっしょに使います）' : ''}${score.warnings.length ? `。${score.warnings.join('／')}` : ''}`);
+    goEdit();
+  };
+  const onImported = (score: ImportedScore, name: string) => {
+    const usable = score.tracks.map((t, i) => ({ t, i })).filter((x) => !x.t.isDrum && x.t.notes.length);
+    if (usable.length === 1) applyImported(score, usable[0].i, name);
+    else {
+      setShowImport(false);
+      setImportChoice({ score, name });
+    }
+  };
+  const finishOnboarding = () => {
+    try {
+      localStorage.setItem(ONBOARD_KEY, '1');
+    } catch {
+      /* noop */
+    }
+    setOnboard(false);
   };
 
   const applyMidi = (bpm: number, timeSig: [number, number], notes: NoteEvent[], fname: string) => {
@@ -492,7 +580,7 @@ export default function App() {
     setPast((h) => [...h, project.notes]);
     setMidiChoice(null);
     setMsg(`MIDIから ${tab.length} 音を読み込み、TAB譜にしました`);
-    setTab('tab');
+    goEdit();
   };
 
   // ---- 解析 ----
@@ -578,7 +666,7 @@ export default function App() {
         setBusy({ ratio: 0.98, label: '弦とフレットを決めています…' });
         const fresh = replaceInRange(res.notes, range, tuningForPart());
         setProject((p) => ({ ...p, range: whole || !hadRange ? undefined : range }));
-        setTab('tab');
+        goEdit();
         const doubtful = fresh.filter((n) => isDoubtful(n)).length;
         setMsg(`${fmt(range.end - range.start)} ぶんを解析して ${fresh.length} 音を見つけました${doubtful ? `（要確認 ${doubtful} 音）` : ''}`);
         return;
@@ -594,7 +682,7 @@ export default function App() {
       // 範囲外の音と、手で直した音は残す
       const fresh = replaceInRange(notes, range, tuningForPart());
       setProject((p) => ({ ...p, range: whole || !hadRange ? undefined : range }));
-      setTab('tab');
+      goEdit();
       const doubtful = fresh.filter((n) => isDoubtful(n)).length;
       setMsg(`${fresh.length} 音を見つけました${doubtful ? `（要確認 ${doubtful} 音）` : ''}。違うところはタップして直せます`);
     } catch (e) {
@@ -803,7 +891,6 @@ export default function App() {
     decodedRef.current = null;
     rawRef.current = null;
     setAudioUrl(blob ? URL.createObjectURL(blob) : null);
-    setPanel('none');
     setStems(null);
     setAnalyzePart('mix');
     // パートが保存されていれば、それも読み込む
@@ -822,7 +909,8 @@ export default function App() {
       /* パートがなくても普通に開く */
     }
     setMsg(blob ? `「${p.title}」を開きました` : `「${p.title}」を開きました（音源は保存されていません）`);
-    setTab(p.notes.length ? 'tab' : 'source');
+    if (p.notes.length) goEdit();
+    else goMake(blob ? 'analyze' : 'load');
   };
   const startNew = () => {
     if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -834,7 +922,10 @@ export default function App() {
     setPast([]);
     setFuture([]);
     setSelectedId(null);
-    setPanel('none');
+    setStems(null);
+    setAnalyzePart('mix');
+    setMonoPref(null);
+    goMake('load');
   };
 
   const range = project.range ?? { start: 0, end: duration };
@@ -869,86 +960,154 @@ export default function App() {
   const chordList = useMemo(() => (showChords && project.notes.length ? chordTimeline(project.notes).filter((c) => c.end - c.start >= 0.15) : []), [project.notes, showChords]);
 
   const songLen = Math.max(duration, ...project.notes.map((n) => n.start + n.duration), 0);
-  const steps: { key: MainTab; label: string; done: boolean }[] = [
-    { key: 'source', label: '音源', done: !!audioUrl || project.notes.length > 0 },
-    { key: 'source', label: '解析', done: project.notes.length > 0 },
-    { key: 'tab', label: '直す', done: project.notes.some((n) => n.locked) },
-    { key: 'tab', label: '練習', done: practiced },
+  const hasSong = project.notes.length > 0 || !!audioUrl;
+  const makeSteps: { key: MakeStep; label: string; done: boolean }[] = [
+    { key: 'load', label: '読み込み', done: !!audioUrl || project.notes.length > 0 },
+    { key: 'analyze', label: '解析', done: project.notes.length > 0 },
+    { key: 'edit', label: '編集', done: project.notes.some((n) => n.locked) },
   ];
+  /** 音源のファイル選び（種類ごとに選べるものを変える） */
+  const pickFile = (accept: string) => {
+    const el = fileRef.current;
+    if (!el) return;
+    el.accept = accept;
+    el.click();
+  };
+  const ACCEPT_AUDIO = 'audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg';
+  const ACCEPT_VIDEO = 'video/*,.mov,.mp4,.m4v';
+  const ACCEPT_ZIP = '.zip,application/zip,audio/wav,.wav';
+  const saveNotebook = async () => {
+    try {
+      const txt = await (await fetch('./colab-notebook.json')).text();
+      const r = await saveFile('TAB_Studio_パート分け.ipynb', new Blob([txt], { type: 'application/x-ipynb+json' }));
+      setMsg(r.status === 'zipped' ? `「${r.filename}」を保存しました。ファイルアプリでZIPをタップして出てきた .ipynb を、Colabでアップロードしてください` : saveMessage(r));
+    } catch {
+      setMsg('保存できませんでした');
+    }
+  };
+  const [confirmDel, setConfirmDel] = useState<string | null>(null);
+  const dateStr = (t: number) => new Date(t).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const showDock = tab === 'make' || tab === 'play';
+  const withAction = tab === 'make' && step === 'analyze' && !!audioUrl;
+  const editing = tab === 'make' && step === 'edit';
+
+  const tabView = (mode: 'edit' | 'play') => (
+    <div className="tabwrap" style={{ minHeight: tabHeight(project.tuning.length) }}>
+      <TabView
+        project={project}
+        duration={songLen}
+        pxPerSec={pxPerSec}
+        playhead={time}
+        playing={playing}
+        selectedId={mode === 'edit' ? selectedId : null}
+        addMode={mode === 'edit' && addMode}
+        dark={dark}
+        isDoubtful={isDoubtful}
+        loop={loopRegion}
+        focusTime={focusTime}
+        onSelect={
+          mode === 'edit'
+            ? setSelectedId
+            : (id) => {
+                const n = id ? project.notes.find((x) => x.id === id) : null;
+                if (n) seek(n.start);
+              }
+        }
+        onAdd={addNote}
+        onSeek={seek}
+        onScrubStart={scrubStart}
+        onScrub={scrub}
+        onScrubEnd={scrubEnd}
+        chords={chordList}
+        hideAhead={mode === 'play' && hideAhead}
+        selMode={mode === 'edit' && selMode}
+        selRange={mode === 'edit' ? selRange : null}
+        onSelRange={(r) => {
+          setSelRange(r);
+          setSelectedId(null);
+        }}
+        barRangeAt={(t) => {
+          const b = barAt(t);
+          return { start: barStart(b), end: barStart(b + 1) };
+        }}
+      />
+    </div>
+  );
+
+  const fretboard = showBoard && project.notes.length > 0 && (
+    <Fretboard
+      notes={boardNotes}
+      strings={project.tuning.length}
+      capo={project.capo}
+      highlightId={editing ? selectedId : null}
+      title={editing && selected ? '選んだ音の場所' : playing ? '今鳴っている音' : boardNotes.length ? `${fmt(time)} の音` : '再生すると、鳴っている音がここに出ます'}
+    />
+  );
+
+  const emptyTab = (
+    <div className="empty">
+      <div className="emptyicon" aria-hidden>
+        𝄞
+      </div>
+      <p>まだTAB譜がありません</p>
+      <div className="col">
+        <button className="primary" onClick={() => goMake(audioUrl ? 'analyze' : 'load')}>
+          {audioUrl ? '音源を解析する' : '音源を読み込む'}
+        </button>
+        <button className="sub" onClick={() => setShowImport(true)}>
+          TAB譜を読み込む
+        </button>
+      </div>
+    </div>
+  );
+
+  const titleBar = (
+    <div className="songbar">
+      <input className="title" value={project.title} onChange={(e) => patch({ title: e.target.value })} aria-label="曲名" />
+      <div className="chips">
+        <span className="chip-s">{instrumentOf(project) === 'bass' ? `ベース${project.tuning.length}弦` : 'ギター'}</span>
+        <span className="chip-s">♩{Math.round(project.bpm)}</span>
+        <span className="chip-s">{project.timeSig.join('/')}</span>
+        {project.capo > 0 && <span className="chip-s">カポ{project.capo}</span>}
+        {project.audioName && <span className="chip-s">♪ 音源</span>}
+      </div>
+    </div>
+  );
 
   return (
-    <div className="app">
-      <header className="top">
-        <div className="brand">
-          <svg viewBox="0 0 40 40" width="30" height="30" aria-hidden>
-            <path d="M20 3c9 0 16 5 16 13 0 9-9 19-16 21C13 35 4 25 4 16 4 8 11 3 20 3z" fill="var(--pick)" />
-            {[14, 19, 24].map((y) => (
-              <line key={y} x1="11" x2="29" y1={y} y2={y} stroke="#fff" strokeWidth="1.6" />
-            ))}
-          </svg>
-          <div>
-            <input className="title" value={project.title} onChange={(e) => patch({ title: e.target.value })} aria-label="曲名" />
-            <div className="chips">
-              <span className="chip-s">{project.audioName ? '♪ 音源あり' : '音源なし'}</span>
-              <span className="chip-s">♩={Math.round(project.bpm)}</span>
-              <span className="chip-s">{project.timeSig.join('/')}</span>
-              {project.capo > 0 && <span className="chip-s">カポ{project.capo}</span>}
-              {instrumentOf(project) === 'bass' && <span className="chip-s">ベース{project.tuning.length}弦</span>}
-            </div>
+    <div className={'app' + (showDock ? ' withdock' : '') + (withAction ? ' withaction' : '')}>
+      {/* ================= 上のバー ================= */}
+      <header className="appbar">
+        {tab === 'home' ? (
+          <div className="brand">
+            <svg viewBox="0 0 40 40" width="30" height="30" aria-hidden>
+              <path d="M20 3c9 0 16 5 16 13 0 9-9 19-16 21C13 35 4 25 4 16 4 8 11 3 20 3z" fill="var(--pick)" />
+              {[14, 19, 24].map((y) => (
+                <line key={y} x1="11" x2="29" y1={y} y2={y} stroke="#fff" strokeWidth="1.6" />
+              ))}
+            </svg>
+            <b>TAB Studio</b>
           </div>
+        ) : tab === 'library' ? (
+          <h1 className="pagetitle">ライブラリ</h1>
+        ) : (
+          titleBar
+        )}
+        <div className="appbar-r">
+          <button className="iconbtn" onClick={() => setShowHelp(true)} aria-label="ヘルプ">
+            ?
+          </button>
+          <button className="iconbtn" onClick={() => setShowSettings(true)} aria-label="設定">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden>
+              <path
+                fill="currentColor"
+                d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm8.94 4.5-.02-.29 1.83-1.43-1.75-3.03-2.17.72a7.6 7.6 0 0 0-1.86-1.08L16.5 5.6h-3.5l-.47 2.29c-.67.27-1.3.63-1.86 1.08l-2.17-.72-1.75 3.03 1.83 1.43a7.6 7.6 0 0 0 0 2.16l-1.83 1.43 1.75 3.03 2.17-.72c.56.45 1.19.81 1.86 1.08l.47 2.29h3.5l.47-2.29c.67-.27 1.3-.63 1.86-1.08l2.17.72 1.75-3.03-1.83-1.43c.04-.35.04-.71.02-1.07z"
+                transform="translate(-2 -2) scale(1.08)"
+              />
+            </svg>
+          </button>
         </div>
-        <nav className="topnav">
-          <button className="ghost small" onClick={() => setPanel(panel === 'library' ? 'none' : 'library')}>
-            保存した曲
-          </button>
-          <button className="ghost icon" onClick={() => setDark(!dark)} aria-label="明るさ切り替え" title="明るさ切り替え">
-            {dark ? '☀' : '☾'}
-          </button>
-        </nav>
       </header>
-
-      <ol className="progsteps" aria-label="進み具合">
-        {steps.map((st, i) => (
-          <li key={st.label} className={st.done ? 'done' : ''}>
-            <button onClick={() => setTab(st.key)}>
-              <span className="dot">{st.done ? '✓' : i + 1}</span>
-              {st.label}
-            </button>
-          </li>
-        ))}
-      </ol>
-
-      {panel === 'library' && (
-        <section className="sheet">
-          <div className="sheethead">
-            <h2>保存した曲</h2>
-            <button onClick={startNew}>＋ 新しい曲</button>
-          </div>
-          {library.length === 0 && <p className="muted">まだありません。編集すると自動でこの端末に保存されます。</p>}
-          <ul className="lib">
-            {library.map((p) => (
-              <li key={p.id}>
-                <button className="libopen" onClick={() => void openProject(p)}>
-                  <b>{p.title}</b>
-                  <span>
-                    {p.notes.length}音・{new Date(p.updatedAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </button>
-                <button
-                  className="ghost danger"
-                  onClick={async () => {
-                    if (p.id === project.id) return setMsg('開いている曲は消せません');
-                    await deleteProject(p.id);
-                    void refreshLibrary();
-                  }}
-                >
-                  削除
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
 
       <input
         ref={fileRef}
@@ -979,483 +1138,634 @@ export default function App() {
         />
       )}
 
-      {/* ================= TAB（主役） ================= */}
-      {tab === 'tab' && (
-        <main className="pane">
-          <div className="tabbar-top">
-            <div className="row tools">
-              <button className="ghost small" onClick={undo} disabled={!past.length}>
-                ↶ 戻す
-              </button>
-              <button className="ghost small" onClick={redo} disabled={!future.length}>
-                ↷ やり直す
-              </button>
-              <button className="ghost small" onClick={() => setPxPerSec((z) => Math.max(30, z / 1.4))}>
-                縮小
-              </button>
-              <button className="ghost small" onClick={() => setPxPerSec((z) => Math.min(600, z * 1.4))}>
-                拡大
-              </button>
-            </div>
-            <div className="row tools">
-              <button className={addMode ? 'toggle on small' : 'toggle small'} onClick={() => { setAddMode(!addMode); setSelMode(false); setSelRange(null); }} aria-pressed={addMode}>
-                {addMode ? '追加中：弦をタップ' : '＋ 音を追加'}
-              </button>
-              <button
-                className={selMode ? 'toggle on small' : 'toggle small'}
-                onClick={() => {
-                  setSelMode(!selMode);
-                  setAddMode(false);
-                  setSelectedId(null);
-                  if (selMode) setSelRange(null);
-                }}
-                aria-pressed={selMode}
-              >
-                {selMode ? '範囲：なぞる／タップ' : '範囲を選ぶ'}
-              </button>
-              <button className="doubt small" onClick={gotoDoubtful} disabled={!doubtfulNotes.length}>
-                要確認 {doubtfulNotes.length} ▶
-              </button>
-            </div>
-          </div>
-          <div className="tabwrap" style={{ minHeight: tabHeight(project.tuning.length) }}>
-            <TabView project={project} duration={songLen} pxPerSec={pxPerSec} playhead={time} playing={playing} selectedId={selectedId} addMode={addMode} dark={dark} isDoubtful={isDoubtful} loop={loopRegion} focusTime={focusTime} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} onScrubStart={scrubStart} onScrub={scrub} onScrubEnd={scrubEnd} chords={chordList} hideAhead={hideAhead} selMode={selMode} selRange={selRange} onSelRange={(r) => { setSelRange(r); setSelectedId(null); }} barRangeAt={(t) => { const b = barAt(t); return { start: barStart(b), end: barStart(b + 1) }; }} />
-          </div>
-          {!project.notes.length ? (
-            <div className="empty">
-              <p>ここにTAB譜ができます。</p>
-              <button className="primary" onClick={() => setTab('source')}>
-                音源を読み込んで解析する
-              </button>
-              <p className="muted small">または「＋ 音を追加」で弦をタップして書き込めます。</p>
-            </div>
-          ) : (
-            <p className="hint muted small">
-              数字をタップ＝その音を直す／オレンジの線のつまみを左右に動かす（または上の帯をタップ）＝そこから再生。<span className="legend blue">青</span>＝手で直した音、<span className="legend red">赤い枠</span>＝AIの自信がない音
-            </p>
-          )}
-
-          {showBoard && project.notes.length > 0 && (
-            <Fretboard
-              notes={boardNotes}
-              strings={project.tuning.length}
-              capo={project.capo}
-              highlightId={selectedId}
-              title={selected ? '選んだ音の場所' : playing ? '今鳴っている音' : boardNotes.length ? `${fmt(time)} の音` : '再生すると、鳴っている音がここに出ます'}
-            />
-          )}
-
-          {stems && (
-            <section className="card mixer">
-              <h2>パートの音量</h2>
-              <div className="row wrap presets">
-                {(
-                  [
-                    ['all', '全部'],
-                    ['noGuitar', 'ギター抜き'],
-                    ['noVocals', '歌なし'],
-                    ['guitarOnly', 'ギターだけ'],
-                    ['drumsOnly', 'ドラムだけ'],
-                  ] as [MixPreset, string][]
-                ).map(([k, l]) => (
-                  <button key={k} className="chip" onClick={() => setStems((ss) => (ss ? applyPreset(ss, k) : ss))}>
-                    {l}
-                  </button>
-                ))}
+      {/* ================= ホーム ================= */}
+      {tab === 'home' && (
+        <main className="pane home">
+          <p className="greet">今日は何を弾く？</p>
+          <button className="hero" onClick={startNew}>
+            <span className="heroplus">＋</span>
+            <span className="ttext">
+              <b>新しい曲を作る</b>
+              <small>音源や動画から、AIがTAB譜を作ります</small>
+            </span>
+          </button>
+          <button className="tile card" onClick={() => setShowImport(true)}>
+            <span className="ticon">▤</span>
+            <span className="ttext">
+              <b>TAB譜を読み込む</b>
+              <small>テキスト・Guitar Pro・MusicXML・写真/PDF</small>
+            </span>
+            <span className="chev">›</span>
+          </button>
+          {hasSong && (
+            <section className="card cont">
+              <span className="lbl">続きから</span>
+              <b className="conttitle">{project.title}</b>
+              <span className="muted small">
+                {project.notes.length ? `${project.notes.length}音` : 'まだTAB譜なし'}
+                {project.audioName ? '・音源あり' : ''}
+              </span>
+              <div className="row">
+                <button className="sub grow" onClick={() => (project.notes.length ? goEdit() : goMake(audioUrl ? 'analyze' : 'load'))}>
+                  編集する
+                </button>
+                <button className="primary grow" onClick={() => setTab('play')} disabled={!project.notes.length}>
+                  ▶ 練習する
+                </button>
               </div>
-              {stems.map((t) => {
-                const g = effectiveGain(t, stems);
-                return (
-                  <div key={t.name} className={g > 0 ? 'mixrow' : 'mixrow off'}>
-                    <span className="mlabel">{t.label}</span>
-                    <button className={t.solo ? 'ms on solo' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, solo: !x.solo }))} aria-pressed={t.solo}>
-                      ソロ
-                    </button>
-                    <button className={t.mute ? 'ms on' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, mute: !x.mute }))} aria-pressed={t.mute}>
-                      消音
-                    </button>
-                    <input type="range" min={0} max={1.5} step={0.05} value={t.gain} onChange={(e) => setTrack(t.name, (x) => ({ ...x, gain: +e.target.value }))} aria-label={`${t.label}の音量`} />
-                    <span className="tnum mval">{Math.round(g * 100)}%</span>
-                  </div>
-                );
-              })}
-              <p className="muted small">下の再生バーで「原曲」を選ぶと、この組み合わせで流れます。変えると音を混ぜ直すので、少しだけ待ちます。</p>
             </section>
           )}
-
-          <section className="card practice">
-            <div className="row between">
-              <h2>くり返し練習</h2>
-              <label className="switch">
-                <input type="checkbox" checked={loopOn} onChange={(e) => setLoopOn(e.target.checked)} />
-                <span>{loopOn ? 'オン' : 'オフ'}</span>
-              </label>
-            </div>
-            <div className={loopOn ? 'loopbox' : 'loopbox off'}>
-              <div className="barpick">
-                <span className="lbl">はじめ</span>
-                <div className="stepper2">
-                  <button onClick={() => setLoopBars((b) => ({ from: Math.max(1, b.from - 1), to: b.to }))}>−</button>
-                  <b>{loopBars.from}小節</b>
-                  <button onClick={() => setLoopBars((b) => ({ from: Math.min(lastBar, b.from + 1), to: Math.max(b.to, b.from + 1) }))}>＋</button>
-                </div>
+          {library.filter((p) => p.id !== project.id).length > 0 && (
+            <section className="recent">
+              <div className="row between">
+                <h2 className="sectitle">最近の曲</h2>
+                <button className="linkbtn" onClick={() => setTab('library')}>
+                  すべて見る ›
+                </button>
               </div>
-              <div className="barpick">
-                <span className="lbl">おわり</span>
-                <div className="stepper2">
-                  <button onClick={() => setLoopBars((b) => ({ from: b.from, to: Math.max(b.from, b.to - 1) }))}>−</button>
-                  <b>{loopBars.to}小節</b>
-                  <button onClick={() => setLoopBars((b) => ({ from: b.from, to: Math.min(lastBar, b.to + 1) }))}>＋</button>
-                </div>
-              </div>
-              <button
-                className="ghost small"
-                onClick={() => {
-                  const b = barAt(time);
-                  setLoopBars({ from: b, to: Math.min(lastBar, b + 1) });
-                  setLoopOn(true);
-                }}
-              >
-                今いる小節から2小節
-              </button>
-              <label className="check">
-                <input type="checkbox" checked={stepUp} onChange={(e) => setStepUp(e.target.checked)} /> 段階練習（1周目50% → 2周目75% → 3周目から100%）
-              </label>
-            </div>
-          </section>
-
-          <section className="card practice">
-            <h2>練習のしかた</h2>
-            <div className="optlist">
-              <label className="check">
-                <input type="checkbox" checked={metroOn} onChange={(e) => setMetroOn(e.target.checked)} /> メトロノーム（1拍目は高い音）
-              </label>
-              <label className={metroOn ? 'check' : 'check off'}>
-                <input type="checkbox" checked={countIn} disabled={!metroOn} onChange={(e) => setCountIn(e.target.checked)} /> 始める前に1小節カウントする
-              </label>
-              {metroOn && (
-                <label className="volrow">
-                  <span className="lbl">クリックの大きさ</span>
-                  <input type="range" min={0.2} max={2} step={0.1} value={metroVol} onChange={(e) => setMetroVol(+e.target.value)} />
-                </label>
-              )}
-              <label className="check">
-                <input type="checkbox" checked={hideAhead} onChange={(e) => setHideAhead(e.target.checked)} /> 隠して弾く（まだ弾いていない数字を「?」にする）
-              </label>
-              <label className="check">
-                <input type="checkbox" checked={showBoard} onChange={(e) => setShowBoard(e.target.checked)} /> 指板図を出す
-              </label>
-              <label className="check">
-                <input type="checkbox" checked={showChords} onChange={(e) => setShowChords(e.target.checked)} /> コード名を出す（和音の上に C・Am など）
-              </label>
-            </div>
-          </section>
-
-          <div className="row wrap below">
-            <button className="ghost small" onClick={reassignAll} disabled={!project.notes.length}>
-              弦・フレットを決め直す
-            </button>
-          </div>
+              <ul className="songlist">
+                {library
+                  .filter((p) => p.id !== project.id)
+                  .slice(0, 3)
+                  .map((p) => (
+                    <li key={p.id}>
+                      <button className="songrow" onClick={() => void openProject(p)}>
+                        <span className="songicon" aria-hidden>
+                          {instrumentOf(p) === 'bass' ? 'B' : 'G'}
+                        </span>
+                        <span className="ttext">
+                          <b>{p.title}</b>
+                          <small>
+                            {p.notes.length}音・{dateStr(p.updatedAt)}
+                          </small>
+                        </span>
+                        <span className="chev">›</span>
+                      </button>
+                    </li>
+                  ))}
+              </ul>
+            </section>
+          )}
+          <button className="linkrow" onClick={() => setShowHelp(true)}>
+            使い方を見る ›
+          </button>
         </main>
       )}
 
-      {/* ================= 音源と解析 ================= */}
-      {tab === 'source' && (
+      {/* ================= 制作 ================= */}
+      {tab === 'make' && (
         <main className="pane">
-          <section className="card">
-            <div className="row between">
-              <h2>
-                <span className="step">1</span>音源
-              </h2>
-              <button onClick={() => fileRef.current?.click()}>ファイルを選ぶ</button>
-            </div>
-            <p className="muted small">{project.audioName ? `♪ ${project.audioName}（${fmt(duration)}）` : 'MP3・M4A・WAV（音源）、MOV・MP4（動画→音だけ取り出します）、Colabで分けたパートのZIP、MIDI、保存した .json が読み込めます'}</p>
-            {audioUrl && (
-              <>
-                <div className="seekwrap">
-                  <div className="rangeband" style={{ left: `${(range.start / (duration || 1)) * 100}%`, width: `${((range.end - range.start) / (duration || 1)) * 100}%` }} />
-                  <input type="range" min={0} max={duration || 0} step={0.01} value={Math.min(time, duration || 0)} onChange={(e) => seek(+e.target.value)} aria-label="再生位置" />
-                </div>
-                <div className="rangebox">
-                  <span className="lbl">解析する範囲</span>
-                  <button className="chip" onClick={() => setRange({ start: time, end: range.end })}>
-                    ここから {fmt(range.start)}
-                  </button>
-                  <button className="chip" onClick={() => setRange({ start: range.start, end: time })}>
-                    ここまで {fmt(range.end)}
-                  </button>
-                  <button className="chip ghost" onClick={() => patch({ range: undefined })}>
-                    全体
-                  </button>
-                </div>
-                <p className="muted small">下の再生バーで「原曲」を選んで聴きながら、範囲の頭と終わりで押してください。「曲全体」を押すと、自動で区切って最後までまとめて解析します（数分かかります）。</p>
-              </>
-            )}
-          </section>
-
-          <section className="card">
-            <div className="row between">
-              <h2>
-                <span className="step">2</span>解析
-              </h2>
-              {busy && abortRef.current ? (
-                <button className="ghost" onClick={() => abortRef.current?.abort()}>
-                  中止
+          <ol className="stepseg" aria-label="制作の工程">
+            {makeSteps.map((st, i) => (
+              <li key={st.key}>
+                <button className={step === st.key ? 'on' : st.done ? 'done' : ''} onClick={() => setStep(st.key)} aria-current={step === st.key ? 'step' : undefined}>
+                  <span className="dot">{st.done && step !== st.key ? '✓' : i + 1}</span>
+                  {st.label}
                 </button>
-              ) : (
-                <div className="row">
-                  <button className="primary" disabled={!audioUrl || !!busy} onClick={() => void analyze()}>
-                    {project.range ? '範囲を解析' : '解析する'}
+              </li>
+            ))}
+          </ol>
+
+          {/* ---- ① 読み込み ---- */}
+          {step === 'load' && (
+            <>
+              {project.audioName && (
+                <section className="card fileinfo">
+                  <span className="ticon">♪</span>
+                  <span className="ttext">
+                    <b>{project.audioName}</b>
+                    <small>{fmt(duration)}</small>
+                  </span>
+                  <button className="primary small" onClick={() => setStep('analyze')}>
+                    解析へ ›
                   </button>
-                  <button disabled={!audioUrl || !!busy} onClick={() => void analyze(true)}>
-                    曲全体
-                  </button>
-                </div>
+                </section>
               )}
-            </div>
-            {stems && (
-              <div className="partsel">
-                <span className="lbl">譜面にするパート</span>
-                <div className="row wrap">
-                  {[{ name: 'mix', label: '全部の音' }, ...stems.filter((t) => t.name !== 'drums')].map((t) => (
-                    <button key={t.name} className={analyzePart === t.name ? 'chip on' : 'chip'} onClick={() => setAnalyzePart(t.name)}>
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-                {analyzePart === 'bass' && <p className="muted small">ベースは、ベース用のTAB譜（4弦）にします。</p>}
-                {(analyzePart === 'vocals' || analyzePart === 'piano') && <p className="muted small">メロディをギターで弾けるTAB譜にします（ピアノの和音は、ギターで押さえられる音だけ残ります）。</p>}
+              <h2 className="sectitle">音源を読み込む</h2>
+              <div className="tiles card">
+                <button className="tile" onClick={() => pickFile(ACCEPT_AUDIO)}>
+                  <span className="ticon">♫</span>
+                  <span className="ttext">
+                    <b>音声ファイル</b>
+                    <small>MP3・M4A・WAV など</small>
+                  </span>
+                  <span className="chev">›</span>
+                </button>
+                <button className="tile" onClick={() => pickFile(ACCEPT_VIDEO)}>
+                  <span className="ticon">▶</span>
+                  <span className="ttext">
+                    <b>動画から読み込む</b>
+                    <small>MOV・MP4 から音だけ取り出します</small>
+                  </span>
+                  <span className="chev">›</span>
+                </button>
+                <button className="tile" onClick={() => pickFile(ACCEPT_ZIP)}>
+                  <span className="ticon">≡</span>
+                  <span className="ttext">
+                    <b>パート分けした音源</b>
+                    <small>Colabで作ったZIP（解凍しなくてOK）</small>
+                  </span>
+                  <span className="chev">›</span>
+                </button>
               </div>
-            )}
-            <div className="sliders">
-              <label>
-                <span>音の拾いやすさ</span>
-                <input type="range" min={0.25} max={0.8} step={0.05} value={1.05 - sens} onChange={(e) => setSens(+(1.05 - +e.target.value).toFixed(2))} />
-                <span className="ends">
-                  <span>少なめ（確かな音だけ）</span>
-                  <span>多め（小さな音も）</span>
+              <h2 className="sectitle">TAB譜を持っているとき</h2>
+              <button className="tile card" onClick={() => setShowImport(true)}>
+                <span className="ticon">▤</span>
+                <span className="ttext">
+                  <b>TAB譜を読み込む</b>
+                  <small>テキスト・Guitar Pro・MusicXML・写真/PDF</small>
                 </span>
-              </label>
-              <label>
-                <span>
-                  短すぎる音を消す <b>{minMs}ms</b>
-                </span>
-                <input type="range" min={20} max={200} step={10} value={minMs} onChange={(e) => setMinMs(+e.target.value)} />
-                <span className="ends">
-                  <span>ほぼ消さない</span>
-                  <span>たくさん消す</span>
-                </span>
-              </label>
-            </div>
-            <div className="monorow">
-              <label className="toggle">
-                <input type="checkbox" checked={mono} onChange={(e) => setMonoPref(e.target.checked)} />
-                <span>
-                  <b>単音モード</b>（同時に鳴る音を1つだけにする）
-                </span>
-              </label>
-              <p className="muted small">
-                {monoPref === null ? (monoAuto ? 'ベースなので自動でオンにしています。' : '和音を弾かないパート（ベース・メロディ）向け。ベースのときは自動でオンになります。') : 'ベースのときは自動でオン、それ以外はオフが目安です。'}
-                {monoPref !== null && (
-                  <button className="linkbtn" onClick={() => setMonoPref(null)}>
-                    自動にもどす
+                <span className="chev">›</span>
+              </button>
+              <details className="card fold">
+                <summary>歌やドラム入りの曲は、パートに分けると精度が上がります</summary>
+                <p className="muted small">
+                  Google Colab（無料）でボーカル・ドラム・ベース・ギター・ピアノ・その他に分けられます。ノートブックを保存して
+                  <a href="https://colab.research.google.com/" target="_blank" rel="noreferrer">
+                    {' '}
+                    Colab{' '}
+                  </a>
+                  でアップロードし、上から順に ▶ を押すと <code>曲名_stems.zip</code> ができます。
+                </p>
+                <button className="sub" onClick={() => void saveNotebook()}>
+                  Colabのノートブックを保存
+                </button>
+              </details>
+            </>
+          )}
+
+          {/* ---- ② 解析 ---- */}
+          {step === 'analyze' && (
+            <>
+              {!audioUrl ? (
+                <div className="empty">
+                  <p>先に音源を読み込んでください</p>
+                  <button className="primary" onClick={() => setStep('load')}>
+                    音源を読み込む
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <section className="card">
+                    <div className="row between">
+                      <h3 className="ctitle">解析する範囲</h3>
+                      <span className="muted small tnum">
+                        {project.range ? `${fmt(range.start)} 〜 ${fmt(range.end)}` : `全体（${fmt(duration)}）`}
+                      </span>
+                    </div>
+                    <div className="seekwrap">
+                      <div className="rangeband" style={{ left: `${(range.start / (duration || 1)) * 100}%`, width: `${((range.end - range.start) / (duration || 1)) * 100}%` }} />
+                      <input type="range" min={0} max={duration || 0} step={0.01} value={Math.min(time, duration || 0)} onChange={(e) => seek(+e.target.value)} aria-label="再生位置" />
+                    </div>
+                    <div className="row wrap">
+                      <button className="chip" onClick={() => setRange({ start: time, end: range.end })}>
+                        ここから
+                      </button>
+                      <button className="chip" onClick={() => setRange({ start: range.start, end: time })}>
+                        ここまで
+                      </button>
+                      <button className="chip ghost" onClick={() => patch({ range: undefined })} disabled={!project.range}>
+                        全体にもどす
+                      </button>
+                    </div>
+                    <p className="muted small">「原曲」で再生しながら、頭と終わりで押します。</p>
+                  </section>
+
+                  {stems && (
+                    <section className="card">
+                      <h3 className="ctitle">譜面にするパート</h3>
+                      <div className="row wrap">
+                        {[{ name: 'mix', label: '全部の音' }, ...stems.filter((t) => t.name !== 'drums')].map((t) => (
+                          <button key={t.name} className={analyzePart === t.name ? 'chip on' : 'chip'} onClick={() => setAnalyzePart(t.name)}>
+                            {t.label}
+                          </button>
+                        ))}
+                      </div>
+                      {analyzePart === 'bass' && <p className="muted small">ベース用のTAB譜（4弦）にします。</p>}
+                      {(analyzePart === 'vocals' || analyzePart === 'piano') && <p className="muted small">メロディをギターで弾ける場所に置きます。</p>}
+                    </section>
+                  )}
+
+                  <section className="card">
+                    <h3 className="ctitle">音の拾いやすさ</h3>
+                    <input className="wide" type="range" min={0.25} max={0.8} step={0.05} value={1.05 - sens} onChange={(e) => setSens(+(1.05 - +e.target.value).toFixed(2))} aria-label="音の拾いやすさ" />
+                    <div className="ends">
+                      <span>少なめ（確かな音だけ）</span>
+                      <span>多め（小さな音も）</span>
+                    </div>
+                    <button className="foldbtn" onClick={() => setDetailOpen(!detailOpen)} aria-expanded={detailOpen}>
+                      詳しい設定 {detailOpen ? '⌃' : '⌄'}
+                      {!detailOpen && <span className="muted small">（単音モード{mono ? 'オン' : 'オフ'}・短い音 {minMs}ms）</span>}
+                    </button>
+                    {detailOpen && (
+                      <div className="details">
+                        <label className="slider">
+                          <span>
+                            短すぎる音を消す <b>{minMs}ms</b>
+                          </span>
+                          <input type="range" min={20} max={200} step={10} value={minMs} onChange={(e) => setMinMs(+e.target.value)} />
+                        </label>
+                        <div className="monorow">
+                          <label className="toggle">
+                            <input type="checkbox" checked={mono} onChange={(e) => setMonoPref(e.target.checked)} />
+                            <span>
+                              <b>単音モード</b>（同時に鳴る音を1つだけにする）
+                            </span>
+                          </label>
+                          <p className="muted small">
+                            {monoPref === null ? (monoAuto ? 'ベースなので自動でオンにしています。' : 'ベース・メロディ向け。ベースのときは自動でオンになります。') : 'ベースのときは自動でオン、それ以外はオフが目安です。'}
+                            {monoPref !== null && (
+                              <button className="linkbtn" onClick={() => setMonoPref(null)}>
+                                自動にもどす
+                              </button>
+                            )}
+                          </p>
+                          {mono && !rawRef.current && project.notes.length > 0 && !busy && (
+                            <button className="sub small" onClick={() => applyMonoToCurrent()}>
+                              今のTAB譜を単音にする
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                  {rawRef.current && (rawRef.current.sens !== sens || rawRef.current.minMs !== minMs || rawRef.current.mono !== mono) && !busy && (
+                    <button className="rebuild" onClick={() => void rebuild()}>
+                      この設定で作り直す（すぐ終わります）
+                    </button>
+                  )}
+                  {busy && (
+                    <div className="progress" role="status">
+                      <div className="bar" style={{ width: `${Math.round(busy.ratio * 100)}%` }} />
+                      <span>{busy.label}</span>
+                    </div>
+                  )}
+                  {project.notes.length > 0 && !busy && (
+                    <button className="linkrow" onClick={goEdit}>
+                      今のTAB譜を見る（{project.notes.length}音） ›
+                    </button>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {/* ---- ③ 編集 ---- */}
+          {step === 'edit' && (
+            <>
+              <div className="toolbar" role="toolbar" aria-label="編集">
+                <button className="tb" onClick={undo} disabled={!past.length} aria-label="戻す">
+                  ↶
+                </button>
+                <button className="tb" onClick={redo} disabled={!future.length} aria-label="やり直す">
+                  ↷
+                </button>
+                <button
+                  className={addMode ? 'tb on' : 'tb'}
+                  onClick={() => {
+                    setAddMode(!addMode);
+                    setSelMode(false);
+                    setSelRange(null);
+                  }}
+                  aria-pressed={addMode}
+                >
+                  {addMode ? '弦をタップ' : '＋ 音'}
+                </button>
+                <button
+                  className={selMode ? 'tb on' : 'tb'}
+                  onClick={() => {
+                    setSelMode(!selMode);
+                    setAddMode(false);
+                    setSelectedId(null);
+                    if (selMode) setSelRange(null);
+                  }}
+                  aria-pressed={selMode}
+                >
+                  {selMode ? 'なぞる' : '範囲'}
+                </button>
+                {doubtfulNotes.length > 0 && (
+                  <button className="tb doubt" onClick={gotoDoubtful}>
+                    要確認 {doubtfulNotes.length}
                   </button>
                 )}
-              </p>
-              {mono && !rawRef.current && project.notes.length > 0 && !busy && (
-                <button className="rebuild" onClick={() => applyMonoToCurrent()}>
-                  今のTAB譜を単音にする
+                <span className="grow" />
+                <button className={moreOpen ? 'tb on' : 'tb'} onClick={() => setMoreOpen(!moreOpen)} aria-label="その他の操作" aria-expanded={moreOpen}>
+                  ⋯
                 </button>
-              )}
-            </div>
-            {rawRef.current && (rawRef.current.sens !== sens || rawRef.current.minMs !== minMs || rawRef.current.mono !== mono) && !busy && (
-              <button className="rebuild" onClick={() => void rebuild()}>
-                この設定でTAB譜を作り直す（すぐ終わります）
-              </button>
-            )}
-            {busy && (
-              <div className="progress" role="status">
-                <div className="bar" style={{ width: `${Math.round(busy.ratio * 100)}%` }} />
-                <span>{busy.label}</span>
               </div>
-            )}
-            <p className="muted small">鳴り続けている音を弾き直しと間違えた音や、倍音のまちがいは自動で取り除きます。歌やドラムが入った曲は、Colabでパートに分けてから読み込むと精度が上がります（下の「使い方」）。</p>
-          </section>
-
-          <section className="card help">
-            <details>
-              <summary>使い方とColabで曲をパートに分ける方法</summary>
-              <ol>
-                <li>「ファイルを選ぶ」で曲を読み込み、範囲を決めて「範囲を解析」（または「曲全体」）。AI（Spotify の Basic Pitch）が音を見つけ、弦とフレットを自動で決めます。</li>
-                <li>「TAB」タブで数字をタップすると直せます。手で直した音は青くなり、「決め直す」をしても変わりません。赤い枠の音はAIの自信がない音なので、「要確認 ▶」で順番に見直せます。</li>
-                <li>下の再生バーで「TAB／原曲／両方」を選んで再生。「くり返し練習」で小節を決めてループできます。</li>
-                <li>「設定」でテンポと「1小節目の頭」を合わせると、小節線が曲に合います。</li>
-              </ol>
-              <p>
-                <b>歌やドラム入りの曲は</b>、Google Colab（無料）で ボーカル・ドラム・ベース・ギター・ピアノ・その他 の6つのパートに分けられます。下のボタンでノートブックを保存し、
-                <a href="https://colab.research.google.com/" target="_blank" rel="noreferrer">
-                  colab.research.google.com
-                </a>{' '}
-                の「アップロード」で開きます。▶を上から順に押すと <code>曲名_stems.zip</code> ができるので、そのZIPをこのアプリでそのまま開いてください（解凍しなくてOK）。パートごとの音量を変えたり、ベースやボーカルのパートを譜面にしたりできます。
-              </p>
-              <button
-                onClick={async () => {
-                  try {
-                    const txt = await (await fetch('./colab-notebook.json')).text();
-                    const r = await saveFile('TAB_Studio_パート分け.ipynb', new Blob([txt], { type: 'application/x-ipynb+json' }));
-                    setMsg(r.status === 'zipped' ? `「${r.filename}」を保存しました。ファイルアプリでZIPをタップして出てきた .ipynb を、Colabでアップロードしてください` : saveMessage(r));
-                  } catch {
-                    setMsg('保存できませんでした');
-                  }
-                }}
-              >
-                Colabのノートブックを保存
-              </button>
-            </details>
-          </section>
+              {moreOpen && (
+                <div className="menu" role="menu">
+                  <div className="menurow">
+                    <span>表示の大きさ</span>
+                    <div className="row">
+                      <button className="sub small" onClick={() => setPxPerSec((z) => Math.max(30, z / 1.4))}>
+                        縮小
+                      </button>
+                      <button className="sub small" onClick={() => setPxPerSec((z) => Math.min(600, z * 1.4))}>
+                        拡大
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    className="menuitem"
+                    onClick={() => {
+                      reassignAll();
+                      setMoreOpen(false);
+                    }}
+                    disabled={!project.notes.length}
+                  >
+                    弦・フレットを決め直す
+                  </button>
+                  <button
+                    className="menuitem"
+                    onClick={() => {
+                      autoTempo();
+                      setMoreOpen(false);
+                    }}
+                    disabled={project.notes.length < 8}
+                  >
+                    テンポと小節線を自動で合わせる
+                  </button>
+                  <label className="menuitem check">
+                    <input type="checkbox" checked={showBoard} onChange={(e) => setShowBoard(e.target.checked)} /> 指板図を出す
+                  </label>
+                  <label className="menuitem check">
+                    <input type="checkbox" checked={showChords} onChange={(e) => setShowChords(e.target.checked)} /> コード名を出す
+                  </label>
+                  <button
+                    className="menuitem"
+                    onClick={() => {
+                      setStep('analyze');
+                      setMoreOpen(false);
+                    }}
+                    disabled={!audioUrl}
+                  >
+                    解析をやり直す
+                  </button>
+                </div>
+              )}
+              {tabView('edit')}
+              {!project.notes.length ? (
+                emptyTab
+              ) : (
+                !selected &&
+                !selRange && (
+                  <p className="hint muted small">
+                    数字をタップで直す・つまみを動かすとそこから再生。<span className="legend blue">青</span>＝手で直した音、<span className="legend red">赤枠</span>＝要確認
+                  </p>
+                )
+              )}
+              {fretboard}
+            </>
+          )}
         </main>
       )}
 
-      {/* ================= 設定 ================= */}
-      {tab === 'settings' && (
+      {/* ================= 練習 ================= */}
+      {tab === 'play' && (
         <main className="pane">
-          <section className="card">
-            <h2>リズムと設定</h2>
-            <div className="grid2">
-              <label className="field">
-                <span>テンポ（BPM）</span>
-                <div className="row">
-                  <input type="number" inputMode="decimal" min={30} max={300} step="any" value={Math.round(project.bpm * 100) / 100} onChange={(e) => patch({ bpm: Math.max(30, Math.min(300, +e.target.value || 120)) })} />
-                  <button className="ghost small" onClick={() => void estimate()} disabled={!project.notes.length}>
-                    推定
-                  </button>
-                </div>
-              </label>
-              <label className="field">
-                <span>拍子</span>
-                <select value={project.timeSig.join('/')} onChange={(e) => patch({ timeSig: e.target.value.split('/').map(Number) as [number, number] })}>
-                  {['4/4', '3/4', '6/8', '2/4', '12/8'].map((v) => (
-                    <option key={v}>{v}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>1小節目の頭</span>
-                <div className="row wrap">
-                  <span className="tnum">{fmt2(project.offset)}</span>
-                  <button className="ghost small" onClick={() => patch({ offset: time })}>
-                    今の位置にする
-                  </button>
-                </div>
-                <div className="row nudge">
-                  <button className="ghost small" onClick={() => patch({ offset: Math.max(0, project.offset - beatLen) })}>
-                    ◀ 1拍
-                  </button>
-                  <button className="ghost small" onClick={() => patch({ offset: project.offset + beatLen })}>
-                    1拍 ▶
-                  </button>
-                </div>
-              </label>
-              <label className="field">
-                <span>カポ</span>
-                <select value={project.capo} onChange={(e) => patch({ capo: +e.target.value })}>
-                  {Array.from({ length: 10 }, (_, i) => (
-                    <option key={i} value={i}>
-                      {i === 0 ? 'なし' : `${i}フレット`}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field span2">
-                <span>楽器</span>
-                <div className="seg instseg" role="group" aria-label="楽器">
-                  {(['guitar', 'bass'] as Instrument[]).map((k) => (
+          {tabView('play')}
+          {!project.notes.length ? (
+            emptyTab
+          ) : (
+            <>
+              <div className="quick" role="group" aria-label="練習のしかた">
+                <button className={loopOn ? 'qbtn on' : 'qbtn'} onClick={() => setLoopOn(!loopOn)} aria-pressed={loopOn}>
+                  <span>🔁</span>くり返し
+                </button>
+                <button className={metroOn ? 'qbtn on' : 'qbtn'} onClick={() => setMetroOn(!metroOn)} aria-pressed={metroOn}>
+                  <span>♩</span>メトロノーム
+                </button>
+                <button className={hideAhead ? 'qbtn on' : 'qbtn'} onClick={() => setHideAhead(!hideAhead)} aria-pressed={hideAhead}>
+                  <span>?</span>隠して弾く
+                </button>
+                <button className={showBoard ? 'qbtn on' : 'qbtn'} onClick={() => setShowBoard(!showBoard)} aria-pressed={showBoard}>
+                  <span>▦</span>指板
+                </button>
+              </div>
+
+              {loopOn && (
+                <section className="card practice">
+                  <div className="loopbox">
+                    <div className="barpick">
+                      <span className="lbl">はじめ</span>
+                      <div className="stepper2">
+                        <button onClick={() => setLoopBars((b) => ({ from: Math.max(1, b.from - 1), to: b.to }))}>−</button>
+                        <b>{loopBars.from}小節</b>
+                        <button onClick={() => setLoopBars((b) => ({ from: Math.min(lastBar, b.from + 1), to: Math.max(b.to, b.from + 1) }))}>＋</button>
+                      </div>
+                    </div>
+                    <div className="barpick">
+                      <span className="lbl">おわり</span>
+                      <div className="stepper2">
+                        <button onClick={() => setLoopBars((b) => ({ from: b.from, to: Math.max(b.from, b.to - 1) }))}>−</button>
+                        <b>{loopBars.to}小節</b>
+                        <button onClick={() => setLoopBars((b) => ({ from: b.from, to: Math.min(lastBar, b.to + 1) }))}>＋</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="row wrap">
                     <button
-                      key={k}
-                      className={instrumentOf(project) === k ? 'on' : ''}
+                      className="sub small"
                       onClick={() => {
-                        switchInstrument(k);
-                        setMsg(k === 'bass' ? 'ベースのTAB譜にしました。TABタブの「弦・フレットを決め直す」で今の音もベース用になります' : 'ギターのTAB譜にしました');
+                        const b = barAt(time);
+                        setLoopBars({ from: b, to: Math.min(lastBar, b + 1) });
                       }}
                     >
-                      {k === 'guitar' ? 'ギター（6弦）' : 'ベース'}
+                      今いる小節から2小節
                     </button>
-                  ))}
-                </div>
-              </label>
-              <label className="field span2">
-                <span>チューニング</span>
-                <select value={tuningPresets.findIndex((t) => t.tuning.join() === project.tuning.join())} onChange={(e) => patch({ tuning: tuningPresets[+e.target.value].tuning.slice() })}>
-                  {tuningPresets.map((t, i) => (
-                    <option key={i} value={i}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <button className="autotempo" onClick={autoTempo} disabled={project.notes.length < 8}>
-              テンポと1小節目の頭を自動で合わせる
-            </button>
-            {altBpm && (
-              <button
-                className="ghost small"
-                onClick={() => {
-                  patch({ bpm: altBpm });
-                  setAltBpm(null);
-                }}
-              >
-                もう一つの候補：テンポ {altBpm.toFixed(1)} にする
+                    <label className="check">
+                      <input type="checkbox" checked={stepUp} onChange={(e) => setStepUp(e.target.checked)} /> 段階練習（50→75→100%）
+                    </label>
+                  </div>
+                </section>
+              )}
+
+              {fretboard}
+
+              {stems && (
+                <section className="card mixer">
+                  <h3 className="ctitle">パートの音量</h3>
+                  <div className="row wrap presets">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['noGuitar', 'ギター抜き'],
+                        ['noVocals', '歌なし'],
+                        ['guitarOnly', 'ギターだけ'],
+                        ['drumsOnly', 'ドラムだけ'],
+                      ] as [MixPreset, string][]
+                    ).map(([k, l]) => (
+                      <button key={k} className="chip" onClick={() => setStems((ss) => (ss ? applyPreset(ss, k) : ss))}>
+                        {l}
+                      </button>
+                    ))}
+                  </div>
+                  {stems.map((t) => {
+                    const g = effectiveGain(t, stems);
+                    return (
+                      <div key={t.name} className={g > 0 ? 'mixrow' : 'mixrow off'}>
+                        <span className="mlabel">{t.label}</span>
+                        <button className={t.solo ? 'ms on solo' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, solo: !x.solo }))} aria-pressed={t.solo}>
+                          ソロ
+                        </button>
+                        <button className={t.mute ? 'ms on' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, mute: !x.mute }))} aria-pressed={t.mute}>
+                          消音
+                        </button>
+                        <input type="range" min={0} max={1.5} step={0.05} value={t.gain} onChange={(e) => setTrack(t.name, (x) => ({ ...x, gain: +e.target.value }))} aria-label={`${t.label}の音量`} />
+                        <span className="tnum mval">{Math.round(g * 100)}%</span>
+                      </div>
+                    );
+                  })}
+                  <p className="muted small">「原曲」か「両方」で再生すると、この組み合わせで流れます。</p>
+                </section>
+              )}
+
+              <section className="card">
+                <button className="foldbtn" onClick={() => setPracticeMore(!practiceMore)} aria-expanded={practiceMore}>
+                  練習の詳しい設定 {practiceMore ? '⌃' : '⌄'}
+                </button>
+                {practiceMore && (
+                  <div className="optlist">
+                    <label className={metroOn ? 'check' : 'check off'}>
+                      <input type="checkbox" checked={countIn} disabled={!metroOn} onChange={(e) => setCountIn(e.target.checked)} /> 始める前に1小節カウントする
+                    </label>
+                    <label className="volrow">
+                      <span className="lbl">クリックの大きさ</span>
+                      <input type="range" min={0.2} max={2} step={0.1} value={metroVol} onChange={(e) => setMetroVol(+e.target.value)} disabled={!metroOn} />
+                    </label>
+                    <label className="check">
+                      <input type="checkbox" checked={showChords} onChange={(e) => setShowChords(e.target.checked)} /> コード名を出す
+                    </label>
+                    <div className="row">
+                      <button className="sub small" onClick={() => setPxPerSec((z) => Math.max(30, z / 1.4))}>
+                        譜面を縮小
+                      </button>
+                      <button className="sub small" onClick={() => setPxPerSec((z) => Math.min(600, z * 1.4))}>
+                        拡大
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+              <button className="tile card" onClick={() => setShowTuner(true)}>
+                <span className="ticon">◎</span>
+                <span className="ttext">
+                  <b>チューナー</b>
+                  <small>マイクで音を聴いて合わせます</small>
+                </span>
+                <span className="chev">›</span>
               </button>
-            )}
-            <p className="muted small">解析した音のリズムから推定します。違ったら上で直してください。カポやチューニングを変えたら、TABタブの「弦・フレットを決め直す」を押してください。</p>
-          </section>
-          <Tuner tuning={project.tuning.map((m) => m + project.capo)} />
+            </>
+          )}
         </main>
       )}
 
-      {/* ================= 保存 ================= */}
-      {tab === 'save' && (
+      {/* ================= ライブラリ ================= */}
+      {tab === 'library' && (
         <main className="pane">
-          <section className="card">
-            <h2>保存・書き出し</h2>
-            <div className="row wrap">
-              <button onClick={() => void doExport('pdf')} disabled={!project.notes.length}>
-                PDF
-              </button>
-              <button onClick={() => void doExport('xml')} disabled={!project.notes.length}>
-                MusicXML
-              </button>
-              <button onClick={() => void doExport('json')}>作業ファイル（.json）</button>
-              <button onClick={() => void saveAudioOnly()} disabled={!audioBlobRef.current}>
-                {stems ? '今の音量で混ぜた音を保存' : '音声だけを保存'}
-              </button>
-              <button className="ghost" onClick={() => void copyXml()} disabled={!project.notes.length}>
-                MusicXMLをコピー
-              </button>
+          <div className="row">
+            <button className="primary grow" onClick={startNew}>
+              ＋ 新しい曲
+            </button>
+            <button className="sub grow" onClick={() => setShowImport(true)}>
+              TAB譜を読み込む
+            </button>
+          </div>
+          <h2 className="sectitle">保存した曲</h2>
+          {library.length === 0 && <p className="muted">まだありません。編集すると自動でこの端末に保存されます。</p>}
+          <ul className="songlist card">
+            {library.map((p) => (
+              <li key={p.id} className={p.id === project.id ? 'cur' : ''}>
+                <button className="songrow" onClick={() => (p.id === project.id ? (p.notes.length ? goEdit() : goMake('load')) : void openProject(p))}>
+                  <span className="songicon" aria-hidden>
+                    {instrumentOf(p) === 'bass' ? 'B' : 'G'}
+                  </span>
+                  <span className="ttext">
+                    <b>{p.title}</b>
+                    <small>
+                      {p.id === project.id ? '開いている曲・' : ''}
+                      {p.notes.length}音{p.audioName ? '・音源あり' : ''}・{dateStr(p.updatedAt)}
+                    </small>
+                  </span>
+                </button>
+                {p.id !== project.id &&
+                  (confirmDel === p.id ? (
+                    <button
+                      className="danger small"
+                      onClick={async () => {
+                        await deleteProject(p.id);
+                        setConfirmDel(null);
+                        void refreshLibrary();
+                      }}
+                    >
+                      消す
+                    </button>
+                  ) : (
+                    <button className="iconbtn" onClick={() => setConfirmDel(p.id)} aria-label={`${p.title}を削除`}>
+                      🗑
+                    </button>
+                  ))}
+              </li>
+            ))}
+          </ul>
+
+          <h2 className="sectitle">「{project.title}」を書き出す</h2>
+          <section className="card exports">
+            <div className="exgroup">
+              <span className="lbl">楽譜</span>
+              <div className="row wrap">
+                <button className="sub" onClick={() => void doExport('pdf')} disabled={!project.notes.length}>
+                  PDF
+                </button>
+                <button className="sub" onClick={() => void doExport('xml')} disabled={!project.notes.length}>
+                  MusicXML
+                </button>
+                <button className="ghost" onClick={() => void copyXml()} disabled={!project.notes.length}>
+                  MusicXMLをコピー
+                </button>
+              </div>
             </div>
-            {stems && (
-              <div className="stemsave">
-                <span className="lbl">パートごとに保存</span>
-                <div className="row wrap">
-                  <button className="small" onClick={() => void saveAllStems()}>
-                    全部まとめて（ZIP）
+            <div className="exgroup">
+              <span className="lbl">音声</span>
+              <div className="row wrap">
+                <button className="sub" onClick={() => void saveAudioOnly()} disabled={!audioBlobRef.current}>
+                  {stems ? '今の音量で混ぜた音' : '音声'}
+                </button>
+                {stems && (
+                  <button className="sub" onClick={() => void saveAllStems()}>
+                    パートを全部（ZIP）
                   </button>
+                )}
+              </div>
+              {stems && (
+                <div className="row wrap">
                   {stems.map((t) => (
-                    <button key={t.name} className="small" onClick={() => void saveStem(t)}>
+                    <button key={t.name} className="ghost small" onClick={() => void saveStem(t)}>
                       {t.label}
                     </button>
                   ))}
                 </div>
+              )}
+            </div>
+            <div className="exgroup">
+              <span className="lbl">作業ファイル（別の端末に移す）</span>
+              <div className="row wrap">
+                <button className="sub" onClick={() => void doExport('json')}>
+                  保存（.json）
+                </button>
+                <button className="ghost" onClick={() => pickFile('.json,.tabstudio,.mid,.midi,application/json')}>
+                  作業ファイル・MIDIを開く
+                </button>
               </div>
-            )}
-            <p className="muted small">編集内容はこの端末に自動で保存されます（右上の「保存した曲」）。別の端末に移すときは作業ファイルを使います。</p>
+            </div>
           </section>
+          <p className="muted small">曲はこの端末（このブラウザ）に自動で保存されます。</p>
         </main>
       )}
 
       {/* ================= 範囲をまとめて直すパネル ================= */}
-      {selRange && tab === 'tab' && (
+      {selRange && editing && (
         <div className="editsheet" role="dialog" aria-label="選んだ範囲を直す">
           <div className="row between">
             <div>
@@ -1464,7 +1774,7 @@ export default function App() {
               </b>
               <span className="muted small"> {selCount}音</span>
             </div>
-            <button className="ghost icon" onClick={() => setSelRange(null)} aria-label="選ぶのをやめる">
+            <button className="iconbtn" onClick={() => setSelRange(null)} aria-label="選ぶのをやめる">
               ✕
             </button>
           </div>
@@ -1472,7 +1782,7 @@ export default function App() {
             <button className="ok small" onClick={loopSelection}>
               この範囲をくり返す
             </button>
-            <button className="small" onClick={reassignRange} disabled={!selCount}>
+            <button className="sub small" onClick={reassignRange} disabled={!selCount}>
               弦・フレットを決め直す
             </button>
           </div>
@@ -1507,7 +1817,7 @@ export default function App() {
       )}
 
       {/* ================= 下から出る編集パネル ================= */}
-      {selected && !selRange && tab === 'tab' && (
+      {selected && !selRange && editing && (
         <div className="editsheet" role="dialog" aria-label="音を直す">
           <div className="row between">
             <div>
@@ -1519,7 +1829,7 @@ export default function App() {
                 {pitchName(selected.pitch)}・{barAt(selected.start)}小節目{isDoubtful(selected) ? '・要確認' : ''}
               </span>
             </div>
-            <button className="ghost icon" onClick={() => setSelectedId(null)} aria-label="閉じる">
+            <button className="iconbtn" onClick={() => setSelectedId(null)} aria-label="閉じる">
               ✕
             </button>
           </div>
@@ -1537,19 +1847,25 @@ export default function App() {
             <div className="grp">
               <span className="lbl">フレット</span>
               <div className="stepper">
-                <button onClick={() => setFret(Math.max(0, selected.fret - 1))} aria-label="フレットを下げる">−</button>
+                <button onClick={() => setFret(Math.max(0, selected.fret - 1))} aria-label="フレットを下げる">
+                  −
+                </button>
                 <input type="number" inputMode="numeric" min={0} max={maxFret} value={selected.fret} onChange={(e) => setFret(Math.max(0, Math.min(maxFret, Math.round(+e.target.value || 0))))} aria-label="フレット" />
-                <button onClick={() => setFret(Math.min(maxFret, selected.fret + 1))} aria-label="フレットを上げる">＋</button>
+                <button onClick={() => setFret(Math.min(maxFret, selected.fret + 1))} aria-label="フレットを上げる">
+                  ＋
+                </button>
               </div>
             </div>
             <div className="grp">
               <span className="lbl">弦</span>
               <div className="strings">
-                {project.tuning.map((_, i) => i + 1).map((s) => (
-                  <button key={s} className={s === selected.string ? 'on' : ''} onClick={() => setString(s)} aria-label={`${s}弦`}>
-                    {s}
-                  </button>
-                ))}
+                {project.tuning
+                  .map((_, i) => i + 1)
+                  .map((s) => (
+                    <button key={s} className={s === selected.string ? 'on' : ''} onClick={() => setString(s)} aria-label={`${s}弦`}>
+                      {s}
+                    </button>
+                  ))}
               </div>
             </div>
           </div>
@@ -1594,10 +1910,10 @@ export default function App() {
           </div>
           <div className="row foot2">
             <span className="lbl">長さ</span>
-            <button className="small" onClick={() => stretch(-beat / 4)}>
+            <button className="sub small" onClick={() => stretch(-beat / 4)}>
               短く
             </button>
-            <button className="small" onClick={() => stretch(beat / 4)}>
+            <button className="sub small" onClick={() => stretch(beat / 4)}>
               長く
             </button>
             <span className="grow" />
@@ -1613,76 +1929,305 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 下に固定の再生バー＋タブ ================= */}
+      {/* ================= 下に固定：解析ボタン・再生バー・タブ ================= */}
       <div className="dock">
-        <div className="transport">
-          <button className="startbtn" onClick={playFromStart} aria-label="最初から再生">
-            <span>⏮</span>
-            <small>最初から</small>
-          </button>
-          <button className={playing ? 'play on' : 'play'} onClick={togglePlay} aria-label={playing ? '止める' : '再生'}>
-            {playing ? '❚❚' : '▶'}
-          </button>
-          <div className="tinfo">
-            <span className="tnum">{fmt(time)}</span>
-            <span className="tnum sub">
-              {barAt(time)}小節目{loopOn ? `・🔁${loopBars.from}–${loopBars.to}` : ''}
-              {loopOn && stepUp ? `・${lap + 1}周目 ${Math.round(speedForLap(lap) * 100)}%` : ''}
-            </span>
-          </div>
-          <div className="seg" role="group" aria-label="聴き方">
-            {(['tab', 'audio', 'both'] as Listen[]).map((m) => (
-              <button key={m} className={listen === m ? 'on' : ''} onClick={() => setListen(m)} disabled={m !== 'tab' && !audioUrl}>
-                {m === 'tab' ? 'TAB' : m === 'audio' ? '原曲' : '両方'}
+        {tab === 'make' && step === 'analyze' && audioUrl && (
+          <div className="actionbar">
+            {busy && abortRef.current ? (
+              <button className="sub grow" onClick={() => abortRef.current?.abort()}>
+                中止
               </button>
-            ))}
+            ) : (
+              <>
+                <button className="primary grow2" disabled={!!busy} onClick={() => void analyze()}>
+                  {project.range ? '範囲を解析する' : '解析する'}
+                </button>
+                <button className="sub grow" disabled={!!busy} onClick={() => void analyze(true)}>
+                  曲全体
+                </button>
+              </>
+            )}
           </div>
-          <button
-            className="speedbtn"
-            onClick={() => setSpeed((v) => (v === 1 ? 0.5 : v === 0.5 ? 0.75 : 1))}
-            disabled={loopOn && stepUp}
-            aria-label="速さ（押すたびに 50% → 75% → 100%）"
-          >
-            <small>速さ</small>
-            {Math.round((loopOn && stepUp ? speedForLap(lap) : speed) * 100)}%
-          </button>
-        </div>
+        )}
+        {showDock && (
+          <div className="transport">
+            <button className="startbtn" onClick={playFromStart} aria-label="最初から再生">
+              <span>⏮</span>
+            </button>
+            <button className={playing ? 'play on' : 'play'} onClick={togglePlay} aria-label={playing ? '止める' : '再生'}>
+              {playing ? '❚❚' : '▶'}
+            </button>
+            <div className="tinfo">
+              <span className="tnum">{fmt(time)}</span>
+              <span className="tnum sub">
+                {barAt(time)}小節目{loopOn ? `・🔁${loopBars.from}–${loopBars.to}` : ''}
+                {loopOn && stepUp ? `・${lap + 1}周目 ${Math.round(speedForLap(lap) * 100)}%` : ''}
+              </span>
+            </div>
+            <div className="seg" role="group" aria-label="聴き方">
+              {(['tab', 'audio', 'both'] as Listen[]).map((m) => (
+                <button key={m} className={listen === m ? 'on' : ''} onClick={() => setListen(m)} disabled={m !== 'tab' && !audioUrl}>
+                  {m === 'tab' ? 'TAB' : m === 'audio' ? '原曲' : '両方'}
+                </button>
+              ))}
+            </div>
+            <button
+              className="speedbtn"
+              onClick={() => setSpeed((v) => (v === 1 ? 0.5 : v === 0.5 ? 0.75 : 1))}
+              disabled={loopOn && stepUp}
+              aria-label="速さ（押すたびに 50% → 75% → 100%）"
+            >
+              <small>速さ</small>
+              {Math.round((loopOn && stepUp ? speedForLap(lap) : speed) * 100)}%
+            </button>
+          </div>
+        )}
         <nav className="tabs" aria-label="画面切り替え">
           {(
             [
-              ['source', '音源'],
-              ['tab', 'TAB'],
-              ['settings', '設定'],
-              ['save', '保存'],
-            ] as [MainTab, string][]
-          ).map(([k, label]) => (
-            <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
-              {label}
+              ['home', 'ホーム', 'M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z'],
+              ['make', '制作', 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4'],
+              ['play', '練習', 'M8 5v14l11-7z'],
+              ['library', 'ライブラリ', 'M4 4h4v16H4zM10 4h4v16h-4zM16 5l3.8-1 3 15.5-3.8 1z'],
+            ] as [MainTab, string, string][]
+          ).map(([k, label, d]) => (
+            <button key={k} className={tab === k ? 'on' : ''} onClick={() => (k === 'make' ? setTab('make') : setTab(k))} aria-current={tab === k ? 'page' : undefined}>
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden>
+                <path d={d} fill={k === 'play' || k === 'home' ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth={k === 'play' || k === 'home' ? 0 : 1.8} strokeLinejoin="round" />
+              </svg>
+              <span>{label}</span>
             </button>
           ))}
         </nav>
       </div>
 
-      {midiChoice && (
-        <div className="modal" role="dialog" aria-label="トラックを選ぶ">
-          <div className="sheet">
-            <h2>どのトラックを使いますか？</h2>
-            <ul className="lib">
-              {midiChoice.tracks.map((t, i) => (
-                <li key={i}>
-                  <button className="libopen" onClick={() => applyMidi(midiChoice.bpm, midiChoice.timeSig, t.notes, t.name || 'MIDI')}>
-                    <b>{t.name || `トラック${i + 1}`}</b>
-                    <span>{t.notes.length}音</span>
+      {/* ================= 設定（右上の歯車） ================= */}
+      {showSettings && (
+        <div className="modal" role="dialog" aria-label="設定">
+          <div className="sheet tall">
+            <div className="sheethead">
+              <h2>設定</h2>
+              <button className="iconbtn" onClick={() => setShowSettings(false)} aria-label="閉じる">
+                ✕
+              </button>
+            </div>
+            <h3 className="sectitle">楽器とチューニング</h3>
+            <section className="card">
+              <div className="seg instseg" role="group" aria-label="楽器">
+                {(['guitar', 'bass'] as Instrument[]).map((k) => (
+                  <button
+                    key={k}
+                    className={instrumentOf(project) === k ? 'on' : ''}
+                    onClick={() => {
+                      switchInstrument(k);
+                      setMsg(k === 'bass' ? 'ベースにしました。今の音もベース用にするときは「弦・フレットを決め直す」を押してください' : 'ギターにしました');
+                    }}
+                  >
+                    {k === 'guitar' ? 'ギター' : 'ベース'}
                   </button>
-                </li>
-              ))}
+                ))}
+              </div>
+              <label className="field">
+                <span>チューニング</span>
+                <select value={tuningPresets.findIndex((t) => t.tuning.join() === project.tuning.join())} onChange={(e) => patch({ tuning: tuningPresets[+e.target.value].tuning.slice() })}>
+                  {tuningPresets.findIndex((t) => t.tuning.join() === project.tuning.join()) < 0 && <option value={-1}>読み込んだチューニング</option>}
+                  {tuningPresets.map((t, i) => (
+                    <option key={i} value={i}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>カポ</span>
+                <select value={project.capo} onChange={(e) => patch({ capo: +e.target.value })}>
+                  {Array.from({ length: 10 }, (_, i) => (
+                    <option key={i} value={i}>
+                      {i === 0 ? 'なし' : `${i}フレット`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button className="sub wide" onClick={reassignAll} disabled={!project.notes.length}>
+                弦・フレットを決め直す
+              </button>
+            </section>
+
+            <h3 className="sectitle">テンポと小節線</h3>
+            <section className="card">
+              <div className="grid2">
+                <label className="field">
+                  <span>テンポ（BPM）</span>
+                  <input type="number" inputMode="decimal" min={30} max={300} step="any" value={Math.round(project.bpm * 100) / 100} onChange={(e) => patch({ bpm: Math.max(30, Math.min(300, +e.target.value || 120)) })} />
+                </label>
+                <label className="field">
+                  <span>拍子</span>
+                  <select value={project.timeSig.join('/')} onChange={(e) => patch({ timeSig: e.target.value.split('/').map(Number) as [number, number] })}>
+                    {['4/4', '3/4', '6/8', '2/4', '12/8'].map((v) => (
+                      <option key={v}>{v}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="field">
+                <span>1小節目の頭（{fmt2(project.offset)}）</span>
+                <div className="row wrap">
+                  <button className="sub small" onClick={() => patch({ offset: time })}>
+                    今の再生位置にする
+                  </button>
+                  <button className="sub small" onClick={() => patch({ offset: Math.max(0, project.offset - beatLen) })}>
+                    ◀ 1拍
+                  </button>
+                  <button className="sub small" onClick={() => patch({ offset: project.offset + beatLen })}>
+                    1拍 ▶
+                  </button>
+                </div>
+              </div>
+              <div className="row wrap">
+                <button className="sub" onClick={autoTempo} disabled={project.notes.length < 8}>
+                  自動で合わせる
+                </button>
+                <button className="ghost small" onClick={() => void estimate()} disabled={!project.notes.length}>
+                  テンポだけ推定
+                </button>
+                {altBpm && (
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      patch({ bpm: altBpm });
+                      setAltBpm(null);
+                    }}
+                  >
+                    候補 {altBpm.toFixed(1)} にする
+                  </button>
+                )}
+              </div>
+            </section>
+
+            <h3 className="sectitle">表示</h3>
+            <section className="card">
+              <div className="seg instseg" role="group" aria-label="明るさ">
+                <button className={!dark ? 'on' : ''} onClick={() => setDark(false)}>
+                  ☀ ライト
+                </button>
+                <button className={dark ? 'on' : ''} onClick={() => setDark(true)}>
+                  ☾ ダーク
+                </button>
+              </div>
+            </section>
+
+            <h3 className="sectitle">その他</h3>
+            <section className="card tiles">
+              <button className="tile" onClick={() => setShowTuner(true)}>
+                <span className="ticon">◎</span>
+                <span className="ttext">
+                  <b>チューナー</b>
+                </span>
+                <span className="chev">›</span>
+              </button>
+              <button
+                className="tile"
+                onClick={() => {
+                  setShowSettings(false);
+                  setShowHelp(true);
+                }}
+              >
+                <span className="ticon">?</span>
+                <span className="ttext">
+                  <b>ヘルプ</b>
+                </span>
+                <span className="chev">›</span>
+              </button>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {showTuner && (
+        <div className="modal" role="dialog" aria-label="チューナー">
+          <div className="sheet tall">
+            <div className="sheethead">
+              <h2>チューナー</h2>
+              <button className="iconbtn" onClick={() => setShowTuner(false)} aria-label="閉じる">
+                ✕
+              </button>
+            </div>
+            <Tuner tuning={project.tuning.map((m) => m + project.capo)} />
+          </div>
+        </div>
+      )}
+
+      {showHelp && (
+        <HelpPage
+          onClose={() => setShowHelp(false)}
+          onReplayGuide={() => {
+            setShowHelp(false);
+            setOnboard(true);
+          }}
+          extra={
+            <button className="sub" onClick={() => void saveNotebook()}>
+              Colabのノートブックを保存
+            </button>
+          }
+        />
+      )}
+
+      {showImport && <ImportSheet onClose={() => setShowImport(false)} onScore={onImported} onMidi={(f) => { setShowImport(false); void onFile(f); }} />}
+
+      {importChoice && (
+        <div className="modal" role="dialog" aria-label="パートを選ぶ">
+          <div className="sheet">
+            <h2>どのパートを使いますか？</h2>
+            <ul className="songlist">
+              {importChoice.score.tracks.map((t, i) =>
+                t.isDrum || !t.notes.length ? null : (
+                  <li key={i}>
+                    <button className="songrow" onClick={() => applyImported(importChoice.score, i, importChoice.name)}>
+                      <span className="songicon" aria-hidden>
+                        {t.instrument === 'bass' ? 'B' : 'G'}
+                      </span>
+                      <span className="ttext">
+                        <b>{t.name}</b>
+                        <small>
+                          {t.notes.length}音・{t.instrument === 'bass' ? `ベース${t.tuning.length}弦` : `${t.tuning.length}弦`}
+                        </small>
+                      </span>
+                    </button>
+                  </li>
+                ),
+              )}
             </ul>
-            <button className="ghost" onClick={() => setMidiChoice(null)}>
+            <button className="ghost wide" onClick={() => setImportChoice(null)}>
               やめる
             </button>
           </div>
         </div>
       )}
+
+      {midiChoice && (
+        <div className="modal" role="dialog" aria-label="トラックを選ぶ">
+          <div className="sheet">
+            <h2>どのトラックを使いますか？</h2>
+            <ul className="songlist">
+              {midiChoice.tracks.map((t, i) => (
+                <li key={i}>
+                  <button className="songrow" onClick={() => applyMidi(midiChoice.bpm, midiChoice.timeSig, t.notes, t.name || 'MIDI')}>
+                    <span className="ttext">
+                      <b>{t.name || `トラック${i + 1}`}</b>
+                      <small>{t.notes.length}音</small>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <button className="ghost wide" onClick={() => setMidiChoice(null)}>
+              やめる
+            </button>
+          </div>
+        </div>
+      )}
+
+      {onboard && <Onboarding onDone={finishOnboarding} />}
 
       {msg && (
         <div className="toast" role="status" onClick={() => setMsg('')}>
