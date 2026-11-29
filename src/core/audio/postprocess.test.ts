@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { outputToNotesPoly, noteFramesToTime } from '@spotify/basic-pitch';
 import { extractNoteFrames, frameToTime, type RawOutput } from './postprocess';
-import { notesFromRaw, GUITAR_MIN_PITCH, GUITAR_MAX_PITCH } from './transcribe';
+import { notesFromRaw, modelFrameToTime, GUITAR_MIN_PITCH, GUITAR_MAX_PITCH } from './transcribe';
 
 /** 決まった順に同じ乱数を出す（テストを毎回同じにするため） */
 function rng(seed: number) {
@@ -105,13 +105,32 @@ describe('extractNoteFrames（Basic Pitch の outputToNotesPoly の書き写し�
   });
 });
 
+describe('modelFrameToTime', () => {
+  it('区切り（142フレーム）ごとに、音の進み（36164サンプル）とのずれを引く', () => {
+    expect(modelFrameToTime(0)).toBe(0);
+    expect(modelFrameToTime(141)).toBeCloseTo((141 * 256) / 22050, 12);
+    expect(modelFrameToTime(142)).toBeCloseTo(36164 / 22050, 12);
+    expect(modelFrameToTime(142 * 10 + 5)).toBeCloseTo((36164 * 10 + 5 * 256) / 22050, 12);
+    // ライブラリの frameToTime とのずれは小さい（±10ミリ秒以内）が、0 ではない
+    let maxDiff = 0;
+    for (let f = 0; f < 86 * 90; f++) maxDiff = Math.max(maxDiff, Math.abs(modelFrameToTime(f) - frameToTime(f)));
+    expect(maxDiff).toBeGreaterThan(0.003);
+    expect(maxDiff).toBeLessThan(0.012);
+  });
+});
+
 describe('notesFromRaw', () => {
-  it('旧設定（infer+melodia、ゴースト除去なし）なら以前の transcribe と同じ音になる', () => {
+  it('旧設定（infer+melodia、ゴースト除去なし）なら以前の transcribe と同じ音になる（時刻は modelFrameToTime）', () => {
     const raw = fakeRaw(42);
     const minNoteMs = 60;
     const minFrames = Math.floor((minNoteMs / 1000) * 86);
-    // 以前の transcribe の後半と同じ手順
-    const lib = noteFramesToTime(outputToNotesPoly(raw.frames, raw.onsets, 0.5, 0.3, minFrames))
+    // 以前の transcribe の後半と同じ手順。ただしフレーム → 秒は区切りのずれを直した modelFrameToTime
+    const lib = outputToNotesPoly(raw.frames, raw.onsets, 0.5, 0.3, minFrames)
+      .map((n) => ({
+        pitchMidi: n.pitchMidi,
+        startTimeSeconds: modelFrameToTime(n.startFrame),
+        durationSeconds: modelFrameToTime(n.startFrame + n.durationFrames) - modelFrameToTime(n.startFrame),
+      }))
       .filter((n) => n.durationSeconds >= minNoteMs / 1000 - 0.5 / 86)
       .filter((n) => n.pitchMidi >= GUITAR_MIN_PITCH && n.pitchMidi <= GUITAR_MAX_PITCH)
       .map((n) => `${n.pitchMidi}@${(Math.max(0, n.startTimeSeconds) + 3).toFixed(6)}/${n.durationSeconds.toFixed(6)}`)

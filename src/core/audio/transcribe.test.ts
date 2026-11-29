@@ -117,7 +117,7 @@ describe('transcribe (Basic Pitch, Node CPU)', () => {
   );
 
   slow(
-    '同じ音を4回弾き直しても既定設定で4つとも残る／analyzeRaw → notesFromRaw は transcribe と同じ',
+    '同じ音を4回弾き直しても既定設定で4つとも残る／analyzeRaw → notesFromRaw（波形つき）は transcribe と同じ',
     async () => {
       const audio = new Float32Array(Math.floor(SR * 3.2));
       // A3 を 0.3 秒おきに4回（同じ弦で弾き直す＝前の音はそこで止まる）、そのあと E2 + A3 を同時に
@@ -128,7 +128,7 @@ describe('transcribe (Basic Pitch, Node CPU)', () => {
       const raw = await analyzeRaw(audio, { backend: 'cpu' });
       expect(raw.frames.length).toBe(Math.floor(audio.length / 256));
       expect(raw.frames[0]).toHaveLength(88);
-      const notes = notesFromRaw(raw, {}, 0);
+      const notes = notesFromRaw(raw, {}, 0, audio);
       console.log(
         '[repeat] ' + notes.map((n) => `${n.pitch}@${n.start.toFixed(2)} v=${n.velocity.toFixed(2)} c=${noteConfidence(n).toFixed(2)}`).join(', '),
       );
@@ -143,6 +143,21 @@ describe('transcribe (Basic Pitch, Node CPU)', () => {
         expect(c).toBeGreaterThanOrEqual(0);
         expect(c).toBeLessThanOrEqual(1);
       }
+
+      // 出だしの合わせ直しで、本当の出だしに近づく（波形を渡さない＝AIのフレーム刻みのまま と比べる）
+      const plain = notesFromRaw(raw, {}, 0);
+      const err = (ns: typeof notes) => {
+        let s = 0;
+        for (let i = 0; i < 4; i++) {
+          const t = 0.2 + i * 0.3;
+          const n = ns.find((m) => m.pitch === 57 && Math.abs(m.start - t) < 0.05)!;
+          s += Math.abs(n.start - t);
+        }
+        return s / 4;
+      };
+      console.log(`[repeat] 出だしのずれ（平均）: 合わせ直しなし ${(err(plain) * 1000).toFixed(1)}ms → あり ${(err(notes) * 1000).toFixed(1)}ms`);
+      expect(err(notes)).toBeLessThan(err(plain) + 0.001);
+      expect(err(notes)).toBeLessThan(0.006);
 
       // transcribe（AIをもう1回回す）と同じ結果（ID 以外）
       const again = await transcribe(audio, { backend: 'cpu' });

@@ -26,6 +26,10 @@ export {
 } from './transcribe';
 export type { TranscribeRunOptions, TfBackend, RawOutput } from './transcribe';
 
+// 音の出だしを波形から細かく合わせ直す（notesFromRaw に波形を渡せば自動で使われる。単独でも呼べる）
+export { refineOnsets, REFINE_DEFAULTS } from './refine';
+export type { RefineOptions } from './refine';
+
 // 音の「確からしさ」（0〜1）。CONFIDENCE_REVIEW_THRESHOLD（0.5）未満を「要確認」にする
 export {
   noteConfidence,

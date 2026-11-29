@@ -363,11 +363,12 @@ export default function App() {
   };
 
   // ---- 解析 ----
-  const rawRef = useRef<{ raw: import('./core/audio').RawOutput; range: { start: number; end: number }; sens: number; minMs: number } | null>(null);
+  // samples：AIに渡した音そのもの。音の出だしを波形から細かく読み直す（約0.003秒単位）のに使う
+  const rawRef = useRef<{ raw: import('./core/audio').RawOutput; samples: Float32Array; range: { start: number; end: number }; sens: number; minMs: number } | null>(null);
   /** AIの生の結果 → 音符（ゴースト除去つき）→ 自信の度合いを付ける */
-  const notesWithConfidence = async (raw: import('./core/audio').RawOutput, offset: number): Promise<NoteEvent[]> => {
+  const notesWithConfidence = async (raw: import('./core/audio').RawOutput, samples: Float32Array, offset: number): Promise<NoteEvent[]> => {
     const audio = await import('./core/audio');
-    const notes = audio.notesFromRaw(raw, { onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: true }, offset);
+    const notes = audio.notesFromRaw(raw, { onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: true }, offset, samples);
     const conf = audio.scoreConfidence(notes);
     return notes.map((n) => ({ ...n, confidence: conf.get(n.id) ?? audio.noteConfidence(n) }));
   };
@@ -384,7 +385,7 @@ export default function App() {
   const rebuild = async () => {
     const c = rawRef.current;
     if (!c) return;
-    const notes = await notesWithConfidence(c.raw, c.range.start);
+    const notes = await notesWithConfidence(c.raw, c.samples, c.range.start);
     const fresh = replaceInRange(notes, c.range);
     rawRef.current = { ...c, sens, minMs };
     const doubtful = fresh.filter((n) => isDoubtful(n)).length;
@@ -414,9 +415,9 @@ export default function App() {
       setBusy({ ratio: 0.06, label: 'AIを準備中…（初回は少し時間がかかります）' });
       // AIの生の結果（確率の表）はとっておく。スライダーを動かしたときは、これから作り直すだけで済む
       const raw = await audio.analyzeRaw(samples, {}, (r, label) => setBusy({ ratio: 0.06 + r * 0.9, label: label || 'AIが音を聴いています…' }), ac.signal);
-      rawRef.current = { raw, range, sens, minMs };
+      rawRef.current = { raw, samples, range, sens, minMs };
       setBusy({ ratio: 0.97, label: '弦とフレットを決めています…' });
-      const notes = await notesWithConfidence(raw, range.start);
+      const notes = await notesWithConfidence(raw, samples, range.start);
       // 範囲外の音と、手で直した音は残す
       const fresh = replaceInRange(notes, range);
       setProject((p) => ({ ...p, range }));

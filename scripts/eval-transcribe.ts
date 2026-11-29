@@ -6,6 +6,8 @@
 //   npx vite-node scripts/eval-transcribe.ts --dump clip_arp   … 既定設定での「余分な音・見逃し」を詳しく表示
 //   npx vite-node scripts/eval-transcribe.ts --fresh    … キャッシュを使わずAIを回し直す
 //   npx vite-node scripts/eval-transcribe.ts --param harmonicAmpRatio=0.6   … ゴースト判定のしきい値を試す
+//   npx vite-node scripts/eval-transcribe.ts --timing   … 出だしの時刻のずれ（合わせ直し refineOnsets の前/後）
+//   npx vite-node scripts/eval-transcribe.ts --timing --refine searchBeforeMs=30 biasMs=4 … 合わせ直しの設定を試す
 //
 // ・WAV（16/24/32bit PCM・32bit float）を読み → モノラル → 22050Hz（2:1 なら FIR で間引き）
 // ・AI（Basic Pitch, CPU）は各クリップ1回だけ回し、確率の表を /home/claude/work/raw.json に保存して使い回す
@@ -13,11 +15,12 @@
 //   適合率 P（出した音のうち正しい割合）・再現率 R（正解のうち見つけた割合）・F1 を出す
 import fs from 'node:fs';
 import path from 'node:path';
-import { analyzeRaw, notesFromRaw, DEFAULT_NOTE_SETTINGS, type TranscribeRunOptions } from '../src/core/audio/transcribe';
+import { analyzeRaw, notesFromRaw, modelFrameToTime, DEFAULT_NOTE_SETTINGS, type TranscribeRunOptions } from '../src/core/audio/transcribe';
 import { resampleLinear } from '../src/core/audio/decode';
 import { scoreConfidence, noteConfidence, getFeatures, CONFIDENCE_REVIEW_THRESHOLD } from '../src/core/audio/confidence';
 import { extractNoteFrames, frameToTime, type RawOutput } from '../src/core/audio/postprocess';
 import { removeGhostNotes, GHOST_PARAMS } from '../src/core/audio/ghosts';
+import { refineOnsets, type RefineOptions } from '../src/core/audio/refine';
 import type { NoteEvent } from '../src/core/types';
 
 const WORK = '/home/claude/work';
@@ -132,13 +135,13 @@ interface Score {
   fnTruth: Truth[];
 }
 
-function score(notes: NoteEvent[], truth: Truth[]): Score {
-  // 「音程が同じ & ずれ 50ms 以内」の組を、ずれが小さい順に1対1で確定していく
+function score(notes: NoteEvent[], truth: Truth[], tol = TOL, errs?: number[]): Score {
+  // 「音程が同じ & ずれ tol 以内」の組を、ずれが小さい順に1対1で確定していく
   const pairs: [number, number, number][] = [];
   notes.forEach((n, i) =>
     truth.forEach((g, j) => {
       const d = Math.abs(n.start - g.t);
-      if (n.pitch === g.midi && d <= TOL) pairs.push([d, i, j]);
+      if (n.pitch === g.midi && d <= tol) pairs.push([d, i, j]);
     }),
   );
   pairs.sort((a, b) => a[0] - b[0]);
@@ -148,6 +151,7 @@ function score(notes: NoteEvent[], truth: Truth[]): Score {
     if (usedN.has(i) || usedT.has(j)) continue;
     usedN.add(i);
     usedT.add(j);
+    errs?.push(notes[i].start - truth[j].t); // 符号つきのずれ（＋ = 遅い）
   }
   const tp = usedN.size;
   const fp = notes.length - tp;
@@ -182,6 +186,80 @@ const NAMED: [string, TranscribeRunOptions][] = [
 
 const pct = (x: number) => (x * 100).toFixed(0).padStart(3);
 
+// ---------------------------------------------------------------------------
+// 出だしの時刻のずれ（--timing）
+// ---------------------------------------------------------------------------
+function samplesOf(name: string): Float32Array {
+  const { sr, mono } = readWav(path.join(WORK, name + '.wav'));
+  return to22050(mono, sr);
+}
+
+function errStats(e: number[]) {
+  const a = e.map(Math.abs).sort((x, y) => x - y);
+  const ms = (x: number) => (x * 1000).toFixed(1).padStart(5);
+  const mean = e.reduce((s, x) => s + x, 0) / Math.max(1, e.length);
+  const mae = a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
+  const p95 = a.length ? a[Math.min(a.length - 1, Math.ceil(0.95 * a.length) - 1)] : 0;
+  return { text: `偏り ${ms(mean)}  |平均| ${ms(mae)}  95% ${ms(p95)}`, mean, mae, p95 };
+}
+
+function timingReport(data: { name: string; raw: RawOutput; truth: Truth[] }[], ropts: RefineOptions) {
+  console.log('\n出だしの時刻（正しく対応した音: 音程一致・±50ms）。単位 ミリ秒、＋ = 遅い。F1 は 出だしの許容 ±50/±20/±10ms');
+  console.log('元 = Basic Pitch 本来の時刻（frameToTime）、前 = 区切りのずれを直した時刻（modelFrameToTime）、後 = さらに refineOnsets');
+  console.log('合わせ直しの設定:', JSON.stringify(ropts));
+  const all: Record<string, number[]> = { lib: [], before: [], after: [] };
+  const libF1: number[][] = [[], [], []];
+  const f1s: Record<string, number[]> = { b50: [], a50: [], b20: [], a20: [], b10: [], a10: [] };
+  let tRefine = 0;
+  let secs = 0;
+  for (const d of data) {
+    const x = samplesOf(d.name);
+    const before = notesFromRaw(d.raw, { refineTiming: false });
+    // 参考: Basic Pitch 本来の時刻の付け方（frameToTime）だったら
+    const nf = d.raw.frames.length;
+    const lib = before.map((n) => {
+      let f = 0;
+      while (f < nf && modelFrameToTime(f) < n.start - 1e-9) f++;
+      const end = n.start + n.duration;
+      let g = f;
+      while (g < nf + 200 && modelFrameToTime(g) < end - 1e-9) g++;
+      return { ...n, start: Math.max(0, frameToTime(f)), duration: frameToTime(g) - frameToTime(f) };
+    });
+    const el: number[] = [];
+    const sl = [score(lib, d.truth, TOL, el), score(lib, d.truth, 0.02), score(lib, d.truth, 0.01)];
+    all.lib.push(...el);
+    sl.forEach((x, k) => libF1[k].push(x.f1));
+    console.log(`  ${d.name.padEnd(12)} 元: ${errStats(el).text}  F1 ${sl.map((x) => pct(x.f1)).join('/')}  (${el.length}音)`);
+    const t0 = performance.now();
+    const after = refineOnsets(before, x, 0, ropts);
+    tRefine += performance.now() - t0;
+    secs += x.length / 22050;
+    const eb: number[] = [];
+    const ea: number[] = [];
+    const sb = score(before, d.truth, TOL, eb);
+    const sa = score(after, d.truth, TOL, ea);
+    const sb20 = score(before, d.truth, 0.02);
+    const sa20 = score(after, d.truth, 0.02);
+    const sb10 = score(before, d.truth, 0.01);
+    const sa10 = score(after, d.truth, 0.01);
+    f1s.b10.push(sb10.f1);
+    f1s.a10.push(sa10.f1);
+    all.before.push(...eb);
+    all.after.push(...ea);
+    f1s.b50.push(sb.f1);
+    f1s.a50.push(sa.f1);
+    f1s.b20.push(sb20.f1);
+    f1s.a20.push(sa20.f1);
+    console.log(`  ${''.padEnd(12)} 前: ${errStats(eb).text}  F1 ${pct(sb.f1)}/${pct(sb20.f1)}/${pct(sb10.f1)}  (${eb.length}音)`);
+    console.log(`  ${''.padEnd(12)} 後: ${errStats(ea).text}  F1 ${pct(sa.f1)}/${pct(sa20.f1)}/${pct(sa10.f1)}  (${ea.length}音)  P/R ${pct(sa.p)}/${pct(sa.r)}`);
+  }
+  const m = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
+  console.log(`  ${'全部'.padEnd(12)} 元: ${errStats(all.lib).text}  平均F1 ${libF1.map((a) => pct(m(a))).join('/')}`);
+  console.log(`  ${''.padEnd(12)} 前: ${errStats(all.before).text}  平均F1 ${pct(m(f1s.b50))}/${pct(m(f1s.b20))}/${pct(m(f1s.b10))}`);
+  console.log(`  ${''.padEnd(12)} 後: ${errStats(all.after).text}  平均F1 ${pct(m(f1s.a50))}/${pct(m(f1s.a20))}/${pct(m(f1s.a10))}`);
+  console.log(`  合わせ直しの時間: ${tRefine.toFixed(0)} ms / 音 ${secs.toFixed(1)} 秒`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const fresh = args.includes('--fresh');
@@ -199,6 +277,18 @@ async function main() {
     data.push({ name, raw: await getRaw(name, fresh), truth });
   }
   console.log('既定値（DEFAULT_NOTE_SETTINGS）:', JSON.stringify(DEFAULT_NOTE_SETTINGS));
+
+  if (args.includes('--timing')) {
+    const ropts: Record<string, number> = {};
+    const ri = args.indexOf('--refine');
+    if (ri >= 0) for (const kv of args.slice(ri + 1)) {
+      if (kv.startsWith('--')) break;
+      const [k, v] = kv.split('=');
+      ropts[k] = Number(v);
+    }
+    timingReport(data, ropts as RefineOptions);
+    return;
+  }
 
   const dumpIdx = args.indexOf('--dump');
   if (dumpIdx >= 0) {

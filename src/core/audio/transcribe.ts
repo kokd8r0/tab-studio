@@ -26,9 +26,10 @@
 import type { GraphModel, Tensor, Tensor2D, Tensor3D } from '@tensorflow/tfjs';
 import type { NoteEvent, Progress, TranscribeOptions } from '../types';
 import { newNoteId } from './ids';
-import { ANNOTATIONS_FPS, extractNoteFrames, frameToTime, type RawOutput } from './postprocess';
+import { ANNOTATIONS_FPS, extractNoteFrames, type RawOutput } from './postprocess';
 import { removeGhostNotes } from './ghosts';
 import { rememberFeatures, type NoteFeatures } from './confidence';
+import { refineOnsets } from './refine';
 
 export type { RawOutput } from './postprocess';
 
@@ -64,6 +65,11 @@ export interface TranscribeRunOptions extends TranscribeOptions {
   energyTolerance?: number;
   /** ゴースト（鳴り続け・倍音などのニセの音）を取り除く（removeGhostNotes）。既定は DEFAULT_NOTE_SETTINGS */
   removeGhosts?: boolean;
+  /**
+   * 音の出だしを波形から細かく合わせ直す（refine.ts の refineOnsets）。既定 true。
+   * notesFromRaw では、4番目の引数に波形（samples22050）を渡したときだけ働く。
+   */
+  refineTiming?: boolean;
 }
 
 /**
@@ -83,6 +89,7 @@ export const DEFAULT_NOTE_SETTINGS = {
   melodiaTrick: false,
   energyTolerance: 11,
   removeGhosts: true,
+  refineTiming: true,
 };
 
 function resolveNoteSettings(o: TranscribeRunOptions): typeof DEFAULT_NOTE_SETTINGS {
@@ -96,6 +103,7 @@ function resolveNoteSettings(o: TranscribeRunOptions): typeof DEFAULT_NOTE_SETTI
     melodiaTrick: o.melodiaTrick ?? d.melodiaTrick,
     energyTolerance: o.energyTolerance ?? d.energyTolerance,
     removeGhosts: o.removeGhosts ?? d.removeGhosts,
+    refineTiming: o.refineTiming ?? d.refineTiming,
   };
 }
 
@@ -113,6 +121,19 @@ const OVERLAP_LENGTH_FRAMES = N_OVERLAPPING_FRAMES * FFT_HOP;
 const HOP_SIZE = AUDIO_N_SAMPLES - OVERLAP_LENGTH_FRAMES;
 /** モデルの出力の名前（frames = 音が鳴っている確率、onsets = 出だしの確率、contours = 細かい音程） */
 const OUTPUT_NAMES = ['Identity_1', 'Identity_2', 'Identity'];
+/** 1つの区切りから使うフレーム数（172 − 前後15ずつ = 142） */
+const FRAMES_PER_BATCH = ANNOTATIONS_FPS * 2 - 2 * N_OVERLAP_OVER_2;
+
+/**
+ * フレーム番号 → 秒（runModel の区切り方に合わせた正確な時刻）。
+ * 区切り1つで 142 フレーム（= 142×256 サンプル）ぶんの結果が出るが、音は HOP_SIZE（36164 サンプル）しか進まない。
+ * Basic Pitch 本来の modelFrameToTime（postprocess.ts の frameToTime）は 172 フレームごとに補正するので、
+ * 区切りの位置によって最大 ±8ミリ秒くらい時刻がずれる（90秒だとずれ方がのこぎり状に繰り返す）。
+ */
+export function modelFrameToTime(frame: number): number {
+  const batch = Math.floor(frame / FRAMES_PER_BATCH);
+  return (frame * FFT_HOP - batch * (FRAMES_PER_BATCH * FFT_HOP - HOP_SIZE)) / AUDIO_SAMPLE_RATE;
+}
 
 // ---------------------------------------------------------------------------
 // モデルの読み込みとキャッシュ
@@ -366,9 +387,16 @@ export async function analyzeRaw(
  * @param raw analyzeRaw の結果
  * @param opts しきい値・ゴースト除去など（backend は使わない）
  * @param timeOffset 結果の時刻に足す秒（切り出した範囲の開始秒）。省略時は opts.timeOffset、それも無ければ 0
+ * @param samples22050 analyzeRaw に渡したのと同じ音（任意）。渡すと出だしを波形から細かく合わせ直す
+ *   （opts.refineTiming === false なら合わせない）。渡さなければ AI のフレーム刻み（約11.6ミリ秒）の時刻のまま
  * @returns 発音時刻の早い順に並んだ NoteEvent の配列（呼ぶたびに新しい ID）
  */
-export function notesFromRaw(raw: RawOutput, opts: TranscribeRunOptions = {}, timeOffset?: number): NoteEvent[] {
+export function notesFromRaw(
+  raw: RawOutput,
+  opts: TranscribeRunOptions = {},
+  timeOffset?: number,
+  samples22050?: Float32Array,
+): NoteEvent[] {
   const s = resolveNoteSettings(opts);
   const offset = timeOffset ?? opts.timeOffset ?? 0;
   if (raw.frames.length === 0) return [];
@@ -394,8 +422,8 @@ export function notesFromRaw(raw: RawOutput, opts: TranscribeRunOptions = {}, ti
   const out: NoteEvent[] = [];
   const feats: NoteFeatures[] = [];
   for (const n of fnotes) {
-    const start = frameToTime(n.startFrame);
-    const duration = frameToTime(n.startFrame + n.durationFrames) - start;
+    const start = modelFrameToTime(n.startFrame);
+    const duration = modelFrameToTime(n.startFrame + n.durationFrames) - start;
     if (duration < minDur) continue;
     const ev: NoteEvent = {
       id: newNoteId('n'),
@@ -407,9 +435,11 @@ export function notesFromRaw(raw: RawOutput, opts: TranscribeRunOptions = {}, ti
     out.push(ev);
     feats.push({ id: ev.id, onsetPeak: n.onsetPeak, source: n.source });
   }
-  out.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
-  rememberFeatures(feats, out);
-  return out;
+  // 出だしの細かい合わせ直し（確からしさは時刻も見るので、覚える前にやる）
+  const res = samples22050 && s.refineTiming ? refineOnsets(out, samples22050, offset) : out;
+  res.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+  rememberFeatures(feats, res);
+  return res;
 }
 
 /**
@@ -440,7 +470,7 @@ export async function transcribe(
   onProgress?.(0.9, '音符にまとめ中');
   await yieldToBrowser();
   if (signal?.aborted) throw abortError();
-  const out = notesFromRaw(raw, opts, timeOffset);
+  const out = notesFromRaw(raw, opts, timeOffset, samples22050);
   onProgress?.(1, '完了');
   return out;
 }
