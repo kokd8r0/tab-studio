@@ -1,4 +1,4 @@
-// PDF 書き出し（jsPDF）。A4 縦、TAB 譜。
+// PDF 書き出し（jsPDF）。A4 縦、TAB 譜。線の本数 = 弦の数（ギター 6、ベース 4 か 5）。
 //
 // 日本語について：jsPDF に最初から入っているフォントは日本語を描けない。
 // そこで、曲名など ASCII 以外を含む文字だけは
@@ -8,7 +8,7 @@
 
 import { jsPDF } from 'jspdf';
 import type { Project } from '../types';
-import { STANDARD_TUNING } from '../types';
+import { BASS5_STANDARD_TUNING, BASS_STANDARD_TUNING, STANDARD_TUNING, instrumentOf } from '../types';
 import { beatGroupTicks, buildMeasures, type MEvent, type Measure } from './rhythm';
 
 const GRID = 4;
@@ -21,11 +21,12 @@ const MARGIN_TOP = 15;
 const MARGIN_BOTTOM = 15;
 const CONTENT_W = PAGE_W - MARGIN_X * 2;
 const LINE_GAP = 2.8; // TAB の線の間隔
-const STAFF_H = LINE_GAP * 5;
 const SYS_TOP_PAD = 5; // 小節番号のぶん
 const SYS_BOTTOM_PAD = 10; // リズム（符尾）のぶん
 const SYS_GAP = 6;
-const SYSTEM_H = SYS_TOP_PAD + STAFF_H + SYS_BOTTOM_PAD + SYS_GAP;
+/** 譜表の高さ（線が n 本なら、すき間は n − 1 個） */
+const staffHeight = (nStrings: number) => LINE_GAP * (nStrings - 1);
+const systemHeight = (nStrings: number) => SYS_TOP_PAD + staffHeight(nStrings) + SYS_BOTTOM_PAD + SYS_GAP;
 const CLEF_W = 8;
 const TIMESIG_W = 6;
 const MAX_PER_SYSTEM = 4;
@@ -129,8 +130,11 @@ function drawQuarterGlyph(doc: jsPDF, x: number, y: number): number {
 function tuningLabel(p: Project): string {
   const t = p.tuning;
   const names = [...t].reverse().map((m) => NOTE_NAMES[((m % 12) + 12) % 12]).join(' ');
-  const std = t.length === 6 && t.every((v, i) => v === STANDARD_TUNING[i]);
-  let s = std ? `Tuning: Standard (${names})` : `Tuning: ${names}`;
+  const same = (ref: number[]) => t.length === ref.length && t.every((v, i) => v === ref[i]);
+  const bass = instrumentOf(p) === 'bass';
+  const std = bass ? same(BASS_STANDARD_TUNING) || same(BASS5_STANDARD_TUNING) : same(STANDARD_TUNING);
+  const head = bass ? `Bass (${t.length}-string) ` : '';
+  let s = std ? `${head}Tuning: Standard (${names})` : `${head}Tuning: ${names}`;
   if (p.capo > 0) s += `   Capo ${p.capo}`;
   return s;
 }
@@ -207,6 +211,11 @@ export async function toPdf(project: Project): Promise<Blob> {
   y += 6;
 
   // ── TAB 譜の段
+  const nStrings = Math.max(1, project.tuning.length);
+  const STAFF_H = staffHeight(nStrings);
+  const SYSTEM_H = systemHeight(nStrings);
+  // 線が少ない（ベース）と譜表が低いので、TAB の文字と拍子の数字を小さくする
+  const scale = Math.min(1, STAFF_H / staffHeight(6));
   const systems = layoutSystems(measures);
   systems.forEach((sys, si) => {
     if (y + SYSTEM_H > PAGE_H - MARGIN_BOTTOM + SYS_GAP) {
@@ -214,40 +223,42 @@ export async function toPdf(project: Project): Promise<Blob> {
       y = MARGIN_TOP;
     }
     const top = y + SYS_TOP_PAD; // 1弦（いちばん上の線）
-    const bottom = top + STAFF_H; // 6弦
+    const bottom = top + STAFF_H; // いちばん太い弦（ギター 6弦、ベース 4弦/5弦）
     const left = MARGIN_X;
     const isFirst = si === 0;
     const measuresX0 = left + CLEF_W + (isFirst ? TIMESIG_W : 0);
     const right = measuresX0 + sys.widths.reduce((a, b) => a + b, 0);
     const lineY = (s: number) => top + (s - 1) * LINE_GAP;
 
-    // 6本の線
+    // 弦の数だけ線を引く
     doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.15);
-    for (let s = 1; s <= 6; s++) doc.line(left, lineY(s), right, lineY(s));
+    for (let s = 1; s <= nStrings; s++) doc.line(left, lineY(s), right, lineY(s));
     // 左端の線
     doc.setLineWidth(0.3);
     doc.line(left, top, left, bottom);
 
     // TAB の文字
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
+    doc.setFontSize(10 * Math.max(0.6, scale));
     ['T', 'A', 'B'].forEach((ch, i) => {
       const cy = top + STAFF_H * ((i * 2 + 1) / 6);
+      const hh = 1.9 * Math.max(0.6, scale);
       doc.setFillColor(255, 255, 255);
-      doc.rect(left + CLEF_W / 2 - 1.6, cy - 1.9, 3.2, 3.8, 'F');
+      doc.rect(left + CLEF_W / 2 - 1.6, cy - hh, 3.2, hh * 2, 'F');
       doc.text(ch, left + CLEF_W / 2, cy, { align: 'center', baseline: 'middle' });
     });
 
     // 拍子（最初の段だけ）
     if (isFirst) {
       const tx = left + CLEF_W + TIMESIG_W / 2;
-      doc.setFontSize(13);
+      doc.setFontSize(13 * Math.max(0.6, scale));
+      const th = 2.2 * Math.max(0.6, scale);
       for (const [val, cy] of [[num, top + STAFF_H * 0.28], [den, top + STAFF_H * 0.75]] as const) {
         const str = String(val);
         const w = doc.getTextWidth(str);
         doc.setFillColor(255, 255, 255);
-        doc.rect(tx - w / 2 - 0.3, cy - 2.2, w + 0.6, 4.4, 'F');
+        doc.rect(tx - w / 2 - 0.3, cy - th, w + 0.6, th * 2, 'F');
         doc.text(str, tx, cy, { align: 'center', baseline: 'middle' });
       }
     }

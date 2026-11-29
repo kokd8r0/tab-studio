@@ -1,7 +1,7 @@
 // プロジェクトの保存・読み込み（JSON ファイル）。
 // 形式: { "format": "tab-studio", "version": 1, "project": { ...Project } }
 
-import { MAX_FRET, STANDARD_TUNING, type Project, type TabNote } from '../types';
+import { MAX_FRET, defaultTuningFor, type Instrument, type Project, type TabNote } from '../types';
 
 export const PROJECT_FORMAT = 'tab-studio';
 export const PROJECT_VERSION = 1;
@@ -34,6 +34,7 @@ const isInt = (v: unknown): v is number => isNum(v) && Number.isInteger(v);
  * JSON 文字列からプロジェクトを読み込む。
  * - 形式が違う・値がおかしいときは ProjectParseError（どこが悪いかを日本語で説明）
  * - 書かれていない項目は、ふつうの値で補う（タイトル「無題」、bpm 120、4/4、標準チューニング など）
+ * - instrument（'guitar' | 'bass'）がなければギター扱い（古いファイルもそのまま読める）
  * - 包み（format/version）のない Project そのままの JSON も受け付ける
  */
 export function parseProject(text: string): Project {
@@ -94,12 +95,21 @@ export function parseProject(text: string): Project {
     }
   }
 
-  let tuning = STANDARD_TUNING.slice();
+  // 楽器（なければギター）
+  let instrument: Instrument | undefined;
+  if (raw.instrument !== undefined && raw.instrument !== null) {
+    if (raw.instrument === 'guitar' || raw.instrument === 'bass') instrument = raw.instrument;
+    else bad(`instrument（楽器）は "guitar" か "bass" にしてください（今: ${JSON.stringify(raw.instrument)}）`);
+  }
+
+  // チューニング：配列の長さ = 弦の数（4〜7本）。なければ楽器の標準チューニング
+  let tuning = defaultTuningFor(instrument);
   if (raw.tuning !== undefined) {
     const t = raw.tuning;
-    if (Array.isArray(t) && t.length === 6 && t.every((v) => isInt(v) && v >= 0 && v <= 127)) tuning = t.slice() as number[];
-    else bad('tuning（チューニング）は 0〜127 の整数6個の配列にしてください（1弦から順に）');
+    if (Array.isArray(t) && t.length >= 4 && t.length <= 7 && t.every((v) => isInt(v) && v >= 0 && v <= 127)) tuning = t.slice() as number[];
+    else bad('tuning（チューニング）は 0〜127 の整数 4〜7 個の配列にしてください（1弦から順に）');
   }
+  const nStrings = tuning.length;
 
   const capo = raw.capo === undefined ? 0 : raw.capo;
   if (!isInt(capo) || capo < 0 || capo > 24) bad(`capo（カポ）は 0〜24 の整数にしてください（今: ${JSON.stringify(raw.capo)}）`);
@@ -132,7 +142,7 @@ export function parseProject(text: string): Project {
       if (!isInt(n.pitch) || n.pitch < 0 || n.pitch > 127) errs.push('pitch は 0〜127 の整数');
       if (!isNum(n.start) || n.start < 0) errs.push('start は 0 以上の数');
       if (!isNum(n.duration) || n.duration <= 0) errs.push('duration は 0 より大きい数');
-      if (!isInt(n.string) || n.string < 1 || n.string > 6) errs.push('string は 1〜6');
+      if (!isInt(n.string) || n.string < 1 || n.string > nStrings) errs.push(`string は 1〜${nStrings}`);
       if (!isInt(n.fret) || n.fret < 0 || n.fret > Math.max(MAX_FRET, 24)) errs.push(`fret は 0〜${Math.max(MAX_FRET, 24)}`);
       if (n.velocity !== undefined && !isNum(n.velocity)) errs.push('velocity は 0〜1 の数');
       if (errs.length) return bad(`${where}: ${errs.join('、')}にしてください`);
@@ -169,6 +179,7 @@ export function parseProject(text: string): Project {
     offset: offset as number,
     notes,
   };
+  if (instrument !== undefined) project.instrument = instrument;
   if (artist !== undefined) project.artist = artist;
   if (audioName !== undefined) project.audioName = audioName;
   if (range) project.range = range;

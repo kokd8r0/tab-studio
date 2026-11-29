@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { STANDARD_TUNING, type NoteEvent, type TabNote } from '../types';
+import {
+  BASS5_STANDARD_TUNING,
+  BASS_STANDARD_TUNING,
+  STANDARD_TUNING,
+  instrumentRange,
+  type NoteEvent,
+  type TabNote,
+  type Tuning,
+} from '../types';
 import { assignTab, candidates, groupChords, pitchName, reassignOne } from './index';
 
 let seq = 0;
@@ -254,5 +262,130 @@ describe('reassignOne', () => {
     const b: TabNote = { ...note(59, 0), string: 3, fret: 4 }; // B3（3弦を使用中）
     const alts = reassignOne(a, [a, b], STANDARD_TUNING, 0);
     expect(alts[alts.length - 1].string).toBe(3);
+  });
+});
+
+// ───────────────────────── ベース ─────────────────────────
+
+const B4 = BASS_STANDARD_TUNING; // G2 D2 A1 E1
+const B5 = BASS5_STANDARD_TUNING; // G2 D2 A1 E1 B0
+const soundsRightOn = (t: TabNote, tuning: Tuning, capo = 0) =>
+  tuning[t.string - 1] + capo + t.fret === t.pitch;
+
+describe('bass: candidates', () => {
+  it('E1 (MIDI 28) is only the open 4th string on a 4-string bass', () => {
+    expect(candidates(28, B4)).toEqual([{ string: 4, fret: 0 }]);
+  });
+  it('G2 (MIDI 43): 4 positions; default maxFret for bass is 20', () => {
+    expect(candidates(43, B4)).toEqual([
+      { string: 1, fret: 0 },
+      { string: 2, fret: 5 },
+      { string: 3, fret: 10 },
+      { string: 4, fret: 15 },
+    ]);
+    // 1弦20f（D#4 = 63）まで。21f は出ない
+    expect(candidates(63, B4)).toEqual([{ string: 1, fret: 20 }]);
+    expect(candidates(64, B4)).toEqual([]);
+  });
+  it('5-string: B0 (23) only on string 5', () => {
+    expect(candidates(23, B5)).toEqual([{ string: 5, fret: 0 }]);
+    expect(candidates(28, B5)).toEqual([
+      { string: 4, fret: 0 },
+      { string: 5, fret: 5 },
+    ]);
+  });
+  it('instrumentRange', () => {
+    expect(instrumentRange(B4)).toEqual({ min: 28, max: 63 });
+    expect(instrumentRange(B5, 0, 20)).toEqual({ min: 23, max: 63 });
+    expect(instrumentRange(STANDARD_TUNING)).toEqual({ min: 40, max: 86 });
+    expect(instrumentRange(STANDARD_TUNING, 2)).toEqual({ min: 42, max: 86 });
+  });
+});
+
+describe('bass: assignTab', () => {
+  it('a walking bass line in F stays in one (low) position', () => {
+    // F A C D | B♭ D F G | C E G A | F C F
+    const ps = [29, 33, 36, 38, 34, 38, 41, 43, 36, 40, 43, 45, 41, 36, 29];
+    const tab = assignTab(ps.map((p, i) => note(p, i * 0.5, 0.45)), { tuning: B4 });
+    expect(tab).toHaveLength(ps.length);
+    expect(tab.every((t) => soundsRightOn(t, B4))).toBe(true);
+    expect(tab.every((t) => t.string >= 1 && t.string <= 4)).toBe(true);
+    // 押さえるフレットが全部「手を動かさずに届く」4フレットの中
+    expect(span(tab)).toBeLessThanOrEqual(3);
+    for (const t of tab) expect(t.fret).toBeLessThanOrEqual(4);
+    // F1 は 4弦1f
+    expect(tab[0]).toMatchObject({ string: 4, fret: 1 });
+  });
+
+  it('instrument is inferred from the tuning length, or can be given explicitly', () => {
+    const ns = [note(29, 0), note(33, 0.5), note(36, 1)];
+    const a = assignTab(ns, { tuning: B4 });
+    const b = assignTab(ns, { tuning: B4, instrument: 'bass' });
+    expect(a.map((t) => `${t.string}:${t.fret}`)).toEqual(b.map((t) => `${t.string}:${t.fret}`));
+  });
+
+  it('5-string: low B notes use string 5', () => {
+    const ps = [23, 24, 26, 28, 26, 24, 23]; // B0 C1 D1 E1 D1 C1 B0
+    const tab = assignTab(ps.map((p, i) => note(p, i * 0.5)), { tuning: B5 });
+    expect(tab).toHaveLength(ps.length);
+    expect(tab.every((t) => soundsRightOn(t, B5))).toBe(true);
+    for (const t of tab) if (t.pitch < 28) expect(t.string).toBe(5);
+    expect(tab[0]).toMatchObject({ string: 5, fret: 0 });
+  });
+
+  it('prefers the open string, and avoids the thickest string high up', () => {
+    // 5弦ベースの E1 は 5弦5f より 4弦開放
+    expect(assignTab([note(28, 0)], { tuning: B5 })[0]).toMatchObject({ string: 4, fret: 0 });
+    // C2 は 4弦8f ではなく 3弦3f
+    expect(assignTab([note(36, 0)], { tuning: B4 })[0]).toMatchObject({ string: 3, fret: 3 });
+  });
+
+  it('notes out of the bass range are dropped', () => {
+    const tab = assignTab([note(27, 0), note(28, 0.5), note(63, 1), note(64, 1.5)], { tuning: B4 });
+    expect(tab.map((t) => t.pitch)).toEqual([28, 63]);
+    const tab5 = assignTab([note(22, 0), note(23, 0.5)], { tuning: B5 });
+    expect(tab5.map((t) => t.pitch)).toEqual([23]);
+  });
+
+  it('chords never use more strings than the bass has; span ≤ 4', () => {
+    const ns = [28, 33, 38, 43, 47].map((p, i) => note(p, 0, 1, i === 4 ? 0.1 : 0.9));
+    const tab = assignTab(ns, { tuning: B4 });
+    expect(tab.length).toBeLessThanOrEqual(4);
+    expect(new Set(tab.map((t) => t.string)).size).toBe(tab.length);
+    expect(tab.map((t) => t.pitch)).not.toContain(47);
+    // ランダムでも：弦は 1〜4、指の幅は 4 まで
+    let s = 7;
+    const rnd = () => ((s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+    const rs: NoteEvent[] = [];
+    for (let i = 0; i < 300; i++) rs.push(note(28 + Math.floor(rnd() * 36), Math.floor(rnd() * 80) * 0.1, rnd(), rnd()));
+    const rt = assignTab(rs, { tuning: B4 });
+    expect(rt.length).toBeGreaterThan(0);
+    for (const t of rt) {
+      expect(soundsRightOn(t, B4)).toBe(true);
+      expect(t.string).toBeGreaterThanOrEqual(1);
+      expect(t.string).toBeLessThanOrEqual(4);
+      expect(t.fret).toBeLessThanOrEqual(20);
+    }
+    for (const g of groupChords(rt)) {
+      const ts = g.map((n) => rt.find((t) => t.id === n.id)!);
+      expect(new Set(ts.map((t) => t.string)).size).toBe(ts.length);
+      expect(span(ts)).toBeLessThanOrEqual(4);
+    }
+  });
+
+  it('locks on a string the bass does not have are ignored', () => {
+    const n = note(33, 0); // A1
+    const tab = assignTab([{ ...n, string: 6, fret: 5, locked: true } as TabNote], { tuning: B4 });
+    expect(tab).toHaveLength(1);
+    expect(tab[0].string).toBeLessThanOrEqual(4);
+    expect(soundsRightOn(tab[0], B4)).toBe(true);
+  });
+
+  it('reassignOne works with 4 strings', () => {
+    const a: TabNote = { ...note(43, 0), string: 1, fret: 0 }; // G2
+    const alts = reassignOne(a, [a], B4);
+    expect(alts).toHaveLength(3);
+    expect(alts[0]).toEqual({ string: 2, fret: 5 });
+    for (const p of alts) expect(B4[p.string - 1] + p.fret).toBe(43);
   });
 });

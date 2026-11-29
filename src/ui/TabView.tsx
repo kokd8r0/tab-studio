@@ -42,7 +42,9 @@ const HEAD = 30; // 上の時間・小節番号の帯
 const GAP = 32; // 弦と弦の間隔
 const PAD = 18;
 const CHORD = 18; // コード名を書く帯
-export const TAB_HEIGHT = HEAD + CHORD + GAP * 5 + PAD * 2 + 4;
+/** TAB譜の高さ（弦の本数で変わる。ギター6本・ベース4〜5本） */
+export const tabHeight = (strings = 6) => HEAD + CHORD + GAP * (strings - 1) + PAD * 2 + 4;
+export const TAB_HEIGHT = tabHeight(6);
 const LEFT = 46; // 左端の「TAB」表示ぶん
 const HANDLE_W = 36; // オレンジの線をつかめる幅
 
@@ -69,7 +71,8 @@ export function TabView(p: TabViewProps) {
     const col = palette(dark);
     const dpr = window.devicePixelRatio || 1;
     const W = sc.clientWidth;
-    const H = TAB_HEIGHT;
+    const NS = project.tuning.length;
+    const H = tabHeight(NS);
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
       cv.width = Math.round(W * dpr);
       cv.height = Math.round(H * dpr);
@@ -126,7 +129,7 @@ export function TabView(p: TabViewProps) {
         g.lineWidth = isBar ? 1.4 : 1;
         g.beginPath();
         g.moveTo(x, yOf(1));
-        g.lineTo(x, yOf(6));
+        g.lineTo(x, yOf(NS));
         g.stroke();
         g.globalAlpha = 1;
         if (isBar) {
@@ -167,7 +170,7 @@ export function TabView(p: TabViewProps) {
     // 弦
     g.strokeStyle = col.line;
     g.lineWidth = 1;
-    for (let s = 1; s <= 6; s++) {
+    for (let s = 1; s <= NS; s++) {
       g.beginPath();
       g.moveTo(0, yOf(s));
       g.lineTo(W, yOf(s));
@@ -236,7 +239,8 @@ export function TabView(p: TabViewProps) {
     g.fillStyle = col.text;
     g.font = '800 13px Figtree, system-ui, sans-serif';
     g.textAlign = 'center';
-    ['T', 'A', 'B'].forEach((c, i) => g.fillText(c, (LEFT - 6) / 2, yOf(2) + i * 26 + 4));
+    const tabTop = (yOf(1) + yOf(NS)) / 2 - 26;
+    ['T', 'A', 'B'].forEach((c, i) => g.fillText(c, (LEFT - 6) / 2, tabTop + i * 26 + 4));
 
     // 再生位置
     const px = xOf(playhead);
@@ -324,7 +328,7 @@ export function TabView(p: TabViewProps) {
       return;
     }
     const s = Math.round((y - HEAD - CHORD - PAD) / GAP) + 1;
-    if (s < 1 || s > 6) return;
+    if (s < 1 || s > project.tuning.length) return;
     // 近い音符を探す（指で押しやすいよう、左右22pxまで）
     let best: TabNote | null = null;
     let bestD = 22;
@@ -419,9 +423,9 @@ export function TabView(p: TabViewProps) {
         <canvas ref={canvasRef} className="tabcanvas" />
         <div style={{ width, height: 1 }} />
       </div>
-      {p.selMode && <div className="selband" style={{ top: HEAD, height: TAB_HEIGHT - HEAD }} onPointerDown={onSelDown} onPointerMove={onSelMove} onPointerUp={onSelUp} onPointerCancel={onSelUp} aria-label="範囲を選ぶ（なぞる／タップで1小節）" />}
+      {p.selMode && <div className="selband" style={{ top: HEAD, height: tabHeight(p.project.tuning.length) - HEAD }} onPointerDown={onSelDown} onPointerMove={onSelMove} onPointerUp={onSelUp} onPointerCancel={onSelUp} aria-label="範囲を選ぶ（なぞる／タップで1小節）" />}
       <div className="scrubband" style={{ height: HEAD }} onPointerDown={onDragDown(false)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置の帯（タップ・ドラッグで移動）" />
-      <div ref={handleRef} className="phhandle" style={{ width: HANDLE_W, height: TAB_HEIGHT }} onPointerDown={onDragDown(true)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置（つかんで動かす）" />
+      <div ref={handleRef} className="phhandle" style={{ width: HANDLE_W, height: tabHeight(p.project.tuning.length) }} onPointerDown={onDragDown(true)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置（つかんで動かす）" />
     </div>
   );
 }

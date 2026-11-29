@@ -11,11 +11,22 @@
 //     動的計画法（ビタビ法）で求める。
 //     → 「各段階で、そこまでの最小コストだけ覚えておけば全体の最小が求まる」
 //       という、最短経路問題と同じ発想。
+//  5. ベースにも対応。弦の数はチューニング配列の長さ（4弦・5弦・6弦…）で決まる。
+//     ベースはフレットの幅が広いので指を広げる形を嫌い、低い位置・開放弦を少し好み、
+//     いちばん太い弦の高いフレットはあまり使わない（音がこもるので）。
 // ============================================================================
 
-import { MAX_FRET, STANDARD_TUNING, type NoteEvent, type TabNote, type Tuning } from '../types';
+import {
+  STANDARD_TUNING,
+  instrumentForTuning,
+  maxFretFor,
+  type Instrument,
+  type NoteEvent,
+  type TabNote,
+  type Tuning,
+} from '../types';
 
-/** 弦とフレットの組（string は 1〜6、fret はカポからの相対） */
+/** 弦とフレットの組（string は 1〜弦の数、fret はカポからの相対） */
 export interface Position {
   string: number;
   fret: number;
@@ -29,6 +40,8 @@ export interface AssignOptions {
   locked?: TabNote[];
   /** true にすると、低いフレット（開放弦寄り）をより強く好む */
   preferLowFrets?: boolean;
+  /** 楽器。省略するとチューニングの弦の数から推測（5本以下 → ベース） */
+  instrument?: Instrument;
 }
 
 // ---------------------------------------------------------------------------
@@ -52,13 +65,14 @@ export function pitchName(pitch: number): string {
  * その音を出せる (弦, フレット) をすべて返す。
  * 開放弦の音 + フレット数 = 出る音、なので フレット = 音 − 開放弦の音。
  * カポ c をつけると開放弦が c 半音上がる。fret はカポからの相対で数える。
- * maxFret はギター本体のフレット数なので、カポより上で使えるのは maxFret − c まで。
+ * maxFret は楽器本体のフレット数なので、カポより上で使えるのは maxFret − c まで。
+ * maxFret を省略すると、弦の数から楽器を推測して決める（ギター 22、ベース 20）。
  */
 export function candidates(
   pitch: number,
   tuning: Tuning = STANDARD_TUNING,
   capo = 0,
-  maxFret = MAX_FRET,
+  maxFret: number = maxFretFor(instrumentForTuning(tuning)),
 ): Position[] {
   const p = Math.round(pitch);
   const limit = maxFret - capo;
@@ -124,9 +138,16 @@ export function groupChords(notes: NoteEvent[], windowSec = 0.04): NoteEvent[][]
 interface Weights {
   fret: number; // フレット1つ上がるごとのコスト（低い位置を少し好む）
   open: number; // 開放弦1音のコスト（少しだけ安い）
-  high: number; // 12フレットより上の追加コスト（1フレットごと）
-  veryHigh: number; // 17フレットより上のさらに追加コスト
+  high: number; // highFrom フレットより上の追加コスト（1フレットごと）
+  highFrom: number;
+  veryHigh: number; // veryHighFrom フレットより上のさらに追加コスト
+  veryHighFrom: number;
+  thick: number; // いちばん太い弦の thickFrom フレットより上のコスト（ベース用。ギターは 0）
+  thickFrom: number;
+  thickString: number; // いちばん太い弦（0始まり = 弦の数 − 1）
   span: number; // 指の広がり（3フレット以上）のコスト
+  spanLimits: number[]; // 押さえる幅の上限。まず1つ目で探し、弾けなければ次の値でゆるめる
+  reach: number; // 手を動かさずに届くフレットの差（人差し指〜小指）
   gap: number; // 和音の途中で弦を飛ばす（ミュートが要る）コスト
   shiftBase: number; // 手のポジション移動が「起きる」だけでかかるコスト
   shiftPerFret: number; // 手の移動 1フレットあたりのコスト
@@ -135,13 +156,48 @@ interface Weights {
   sustain: number; // まだ鳴っている弦に次の音を置くコスト
 }
 
-function weights(preferLow: boolean | undefined): Weights {
+function weights(
+  preferLow: boolean | undefined,
+  instrument: Instrument = 'guitar',
+  nStrings = 6,
+): Weights {
+  if (instrument === 'bass') {
+    // ベース：ほとんど単音。低い位置と開放弦を少し好み、ポジションを動かしたがらない。
+    // フレットが広いので、指の幅は 3 まで（4 はがんばれば OK、5 は無理）。
+    return {
+      fret: preferLow ? 0.15 : 0.08,
+      open: 0,
+      high: 0.15,
+      highFrom: 12,
+      veryHigh: 0.4,
+      veryHighFrom: 15,
+      thick: 0.08,
+      thickFrom: 5,
+      thickString: nStrings - 1,
+      span: 0.3,
+      spanLimits: [4],
+      reach: HAND_REACH,
+      gap: 0.1,
+      shiftBase: 0.7,
+      shiftPerFret: 1.0,
+      openWhileHigh: 0.06,
+      stringJump: 0.08,
+      sustain: 1.2,
+    };
+  }
   return {
     fret: preferLow ? 0.15 : 0.06,
     open: preferLow ? 0 : 0.05,
     high: 0.15,
+    highFrom: 12,
     veryHigh: 0.4,
+    veryHighFrom: 17,
+    thick: 0,
+    thickFrom: 0,
+    thickString: nStrings - 1,
     span: 0.4,
+    spanLimits: [4, 5],
+    reach: HAND_REACH,
     gap: 0.1,
     shiftBase: 0.5,
     shiftPerFret: 1.0,
@@ -191,8 +247,12 @@ function localCost(strings: number[], frets: number[], W: Weights): Shape {
     if (f === 0) c += W.open;
     else {
       c += W.fret * f;
-      if (f > 12) c += W.high * (f - 12);
-      if (f > 17) c += W.veryHigh * (f - 17);
+      if (f > W.highFrom) c += W.high * (f - W.highFrom);
+      if (f > W.veryHighFrom) c += W.veryHigh * (f - W.veryHighFrom);
+      // 太い弦の高いところ（ベースの4弦12fなど）は音がこもるので少し避ける
+      if (W.thick && strings[i] === W.thickString && f > W.thickFrom) {
+        c += W.thick * (f - W.thickFrom);
+      }
       if (f < lo) lo = f;
       if (f > hi) hi = f;
     }
@@ -286,18 +346,23 @@ function itemBetter(a: Item, b: Item): boolean {
 
 /**
  * 1グループの押さえ方を作る。弾けないときは
- *   幅4 → 幅5 → 大事でない音を1つ減らす → … の順にゆるめる。
+ *   幅4 → 幅5（ベースは幅4だけ）→ 大事でない音を1つ減らす → … の順にゆるめる。
  */
-function shapesForGroup(group: Item[], W: Weights): { items: Item[]; shapes: Shape[] } {
+function shapesForGroup(
+  group: Item[],
+  W: Weights,
+  nStrings: number,
+): { items: Item[]; shapes: Shape[] } {
   let items = group.slice();
-  // 7音以上は物理的に無理（弦は6本）なので、大事でない音から減らす
-  while (items.length > 6) {
+  const lastLimit = W.spanLimits[W.spanLimits.length - 1];
+  // 弦の数より多い音は物理的に無理なので、大事でない音から減らす
+  while (items.length > nStrings) {
     const victim = weakest(items);
     if (victim < 0) break;
     items.splice(victim, 1);
   }
   for (;;) {
-    for (const limit of [4, 5]) {
+    for (const limit of W.spanLimits) {
       const shapes = enumerateShapes(items, limit, W);
       if (shapes.length) return { items, shapes };
     }
@@ -310,7 +375,7 @@ function shapesForGroup(group: Item[], W: Weights): { items: Item[]; shapes: Sha
     let done = false;
     for (const { i } of removable) {
       const trial = items.filter((_, j) => j !== i);
-      if (enumerateShapes(trial, 5, W).length) {
+      if (enumerateShapes(trial, lastLimit, W).length) {
         items = trial;
         done = true;
         break;
@@ -342,11 +407,11 @@ function weakest(items: Item[]): number {
  *   移動とみなしてしまうので、手の届く範囲で考える）
  * 開放弦だけの押さえ方は手の位置に関係ないので null（＝前の手の位置をそのまま引き継ぐ）。
  */
-function handPositions(sh: Shape): number[] | null {
+function handPositions(sh: Shape, reach: number): number[] | null {
   if (sh.lo < 0) return null;
-  if (sh.hi - sh.lo > HAND_REACH) return [sh.lo]; // 指を広げる形：人差し指は一番下
+  if (sh.hi - sh.lo > reach) return [sh.lo]; // 指を広げる形：人差し指は一番下
   const out: number[] = [];
-  for (let p = Math.max(1, sh.hi - HAND_REACH); p <= sh.lo; p++) out.push(p);
+  for (let p = Math.max(1, sh.hi - reach); p <= sh.lo; p++) out.push(p);
   return out;
 }
 
@@ -370,9 +435,10 @@ interface Row {
 export function assignTab(notes: NoteEvent[], opts: AssignOptions = {}): TabNote[] {
   const tuning = opts.tuning ?? STANDARD_TUNING;
   const capo = opts.capo ?? 0;
-  const maxFret = opts.maxFret ?? MAX_FRET;
-  const W = weights(opts.preferLowFrets);
   const nStrings = tuning.length;
+  const instrument = opts.instrument ?? instrumentForTuning(tuning);
+  const maxFret = opts.maxFret ?? maxFretFor(instrument);
+  const W = weights(opts.preferLowFrets, instrument, nStrings);
 
   // ロックされた音（opts.locked と、入力自体に locked:true が付いたもの）
   const lockedMap = new Map<string, Position>();
@@ -383,6 +449,10 @@ export function assignTab(notes: NoteEvent[], opts: AssignOptions = {}): TabNote
     }
   }
   for (const l of opts.locked ?? []) lockedMap.set(l.id, { string: l.string, fret: l.fret });
+  // 弦の数を超える弦にロックされた音（ギター→ベースに切り替えたときなど）は、ロックを無視して選び直す
+  for (const [id, pos] of lockedMap) {
+    if (pos.string < 1 || pos.string > nStrings) lockedMap.delete(id);
+  }
 
   const items: Item[] = [];
   for (const n of notes) {
@@ -392,7 +462,7 @@ export function assignTab(notes: NoteEvent[], opts: AssignOptions = {}): TabNote
   }
 
   const groups = groupGeneric(items, (it) => it.note, 0.04, itemBetter)
-    .map((g) => shapesForGroup(g, W))
+    .map((g) => shapesForGroup(g, W, nStrings))
     .filter((g) => g.shapes.length > 0);
   if (groups.length === 0) return [];
 
@@ -408,7 +478,7 @@ export function assignTab(notes: NoteEvent[], opts: AssignOptions = {}): TabNote
     // この グループの状態を並べる
     const prevPs = prev ? [...new Set(prev.p)] : [-1];
     shapes.forEach((sh, s) => {
-      for (const p of handPositions(sh) ?? prevPs) {
+      for (const p of handPositions(sh, W.reach) ?? prevPs) {
         row.shape.push(s);
         row.p.push(p);
       }
@@ -516,20 +586,24 @@ function stamp(ring: Float64Array, sh: Shape, gItems: Item[]): void {
  * note を今とは別の位置に置く候補を、まわりの音となじむ順に返す。
  * まわり（前後2秒）の音とのフレットの離れ具合を、時間が近い音ほど重く見て足し合わせる。
  * 同時に鳴る音と弦がかぶる位置・指が届かない位置は最後に回す。
+ * instrument を省略すると、チューニングの弦の数から推測する（5本以下 → ベース）。
  */
 export function reassignOne(
   note: TabNote,
   all: TabNote[],
   tuning: Tuning = STANDARD_TUNING,
   capo = 0,
-  maxFret = MAX_FRET,
+  maxFret?: number,
+  instrument?: Instrument,
 ): Position[] {
-  const W = weights(false);
+  const inst = instrument ?? instrumentForTuning(tuning);
+  const W = weights(false, inst, tuning.length);
+  const reach = W.reach;
   const NEAR = 2; // 秒
   const others = all.filter((o) => o.id !== note.id && Math.abs(o.start - note.start) <= NEAR);
   const same = others.filter((o) => Math.abs(o.start - note.start) <= 0.04);
 
-  const scored = candidates(note.pitch, tuning, capo, maxFret)
+  const scored = candidates(note.pitch, tuning, capo, maxFret ?? maxFretFor(inst))
     .filter((p) => !(p.string === note.string && p.fret === note.fret))
     .map((p) => {
       let c = localCost([p.string - 1], [p.fret], W).local;
@@ -551,7 +625,7 @@ export function reassignOne(
           c += w * W.openWhileHigh * Math.max(0, Math.max(p.fret, o.fret) - 1);
         } else {
           const d = Math.abs(p.fret - o.fret);
-          c += w * (d > HAND_REACH ? W.shiftBase + W.shiftPerFret * (d - HAND_REACH) : 0.05 * d);
+          c += w * (d > reach ? W.shiftBase + W.shiftPerFret * (d - reach) : 0.05 * d);
         }
         c += w * W.stringJump * Math.abs(p.string - o.string) * 0.5;
       }

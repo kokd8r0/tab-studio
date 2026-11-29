@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { STANDARD_TUNING, type NoteEvent, type Project, type TabNote } from '../types';
+import {
+  BASS5_STANDARD_TUNING,
+  BASS_STANDARD_TUNING,
+  STANDARD_TUNING,
+  type NoteEvent,
+  type Project,
+  type TabNote,
+} from '../types';
 import {
   beatsToSec,
   buildMeasures,
@@ -339,5 +346,124 @@ describe('serializeProject / parseProject', () => {
     expect(p.bpm).toBe(120);
     expect(p.timeSig).toEqual([4, 4]);
     expect(p.tuning).toEqual(STANDARD_TUNING);
+  });
+});
+
+// ───────────────────────── ベース ─────────────────────────
+
+/** ベースの音（弦・フレットから実音を計算） */
+function bnote(start: number, duration: number, string: number, fret: number, tuning = BASS_STANDARD_TUNING): TabNote {
+  return { id: `b${idc++}`, pitch: tuning[string - 1] + fret, start, duration, velocity: 0.8, string, fret };
+}
+
+/** PDF の中で、左端（x = 15mm = 42.52pt）から引いた横線の本数を数える */
+async function countStaffLines(blob: Blob): Promise<number> {
+  const lines = new TextDecoder('latin1').decode(new Uint8Array(await blob.arrayBuffer())).split('\n');
+  let count = 0;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const a = /^([\d.]+) ([\d.]+) m$/.exec(lines[i]);
+    const b = /^([\d.]+) ([\d.]+) l$/.exec(lines[i + 1]);
+    if (!a || !b) continue;
+    if (Math.abs(+a[1] - 42.52) < 0.01 && a[2] === b[2] && +b[1] > +a[1]) count++;
+  }
+  return count;
+}
+
+describe('bass: toMusicXML', () => {
+  const p = project(
+    [bnote(0, 0.5, 4, 0), bnote(0.5, 0.5, 4, 3), bnote(1, 0.5, 3, 2), bnote(1.5, 0.5, 2, 0), bnote(1.5, 0.5, 1, 2)],
+    { instrument: 'bass', tuning: BASS_STANDARD_TUNING.slice(), title: 'Bass & Line' },
+  );
+  const xml = toMusicXML(p);
+
+  it('整形式で、パート名は Bass、線は4本', () => {
+    expect(() => checkWellFormed(xml)).not.toThrow();
+    expect(xml).toContain('<part-name>Bass</part-name>');
+    expect(xml).not.toContain('<part-name>Guitar</part-name>');
+    expect(xml).toContain('<sign>TAB</sign>');
+    expect(xml).toContain('<staff-lines>4</staff-lines>');
+    expect(xml).toContain('<midi-program>34</midi-program>');
+  });
+  it('staff-tuning は4つ（line 1 = 4弦 E1、line 4 = 1弦 G2）', () => {
+    expect(xml.match(/<staff-tuning /g)).toHaveLength(4);
+    expect(xml).toContain('<staff-tuning line="1"><tuning-step>E</tuning-step><tuning-octave>1</tuning-octave></staff-tuning>');
+    expect(xml).toContain('<staff-tuning line="4"><tuning-step>G</tuning-step><tuning-octave>2</tuning-octave></staff-tuning>');
+    expect(xml).not.toContain('line="5"><tuning');
+  });
+  it('音の高さは実音（4弦3f = G1）', () => {
+    expect(xml).toContain('<string>4</string><fret>3</fret>');
+    expect(xml).toContain('<pitch><step>G</step><octave>1</octave></pitch>');
+    expect(xml).toContain('<pitch><step>E</step><octave>1</octave></pitch>');
+  });
+  it('5弦ベースは線5本・staff-tuning 5つ（line 1 = B0）', () => {
+    const x5 = toMusicXML(
+      project([bnote(0, 1, 5, 0, BASS5_STANDARD_TUNING)], { instrument: 'bass', tuning: BASS5_STANDARD_TUNING.slice() }),
+    );
+    expect(() => checkWellFormed(x5)).not.toThrow();
+    expect(x5).toContain('<staff-lines>5</staff-lines>');
+    expect(x5.match(/<staff-tuning /g)).toHaveLength(5);
+    expect(x5).toContain('<staff-tuning line="1"><tuning-step>B</tuning-step><tuning-octave>0</tuning-octave></staff-tuning>');
+    expect(x5).toContain('<string>5</string><fret>0</fret>');
+  });
+  it('instrument がないプロジェクトは今までどおりギター（6本線）', () => {
+    const g = toMusicXML(project([note(0, 1, 6, 0)]));
+    expect(g).toContain('<part-name>Guitar</part-name>');
+    expect(g).toContain('<staff-lines>6</staff-lines>');
+    expect(g.match(/<staff-tuning /g)).toHaveLength(6);
+  });
+});
+
+describe('bass: toPdf', () => {
+  it('4弦ベースの PDF が作れて、線は4本', async () => {
+    const notes: TabNote[] = [];
+    for (let i = 0; i < 64; i++) notes.push(bnote(i * 0.5, 0.5, (i % 4) + 1, i % 8));
+    const blob = await toPdf(project(notes, { instrument: 'bass', tuning: BASS_STANDARD_TUNING.slice(), title: 'ベースライン' }));
+    expect(blob.size).toBeGreaterThan(1000);
+    const head = new TextDecoder().decode(new Uint8Array(await blob.arrayBuffer()).slice(0, 5));
+    expect(head).toBe('%PDF-');
+    // 1段＝4本。空のプロジェクト（1段だけ）で数える
+    const empty = await toPdf(project([], { instrument: 'bass', tuning: BASS_STANDARD_TUNING.slice() }));
+    expect(await countStaffLines(empty)).toBe(4);
+  });
+  it('5弦は5本、ギターは6本', async () => {
+    const b5 = await toPdf(project([], { instrument: 'bass', tuning: BASS5_STANDARD_TUNING.slice() }));
+    expect(await countStaffLines(b5)).toBe(5);
+    const g = await toPdf(project([]));
+    expect(await countStaffLines(g)).toBe(6);
+  });
+});
+
+describe('bass: serializeProject / parseProject', () => {
+  it("instrument: 'bass' の往復", () => {
+    const p = project([bnote(0, 0.5, 4, 1), { ...bnote(0.5, 0.5, 3, 3), locked: true }], {
+      instrument: 'bass',
+      tuning: BASS_STANDARD_TUNING.slice(),
+    });
+    const back = parseProject(serializeProject(p));
+    expect(back).toEqual(p);
+    expect(back.instrument).toBe('bass');
+  });
+  it('5弦ベースの往復（5弦の音も読める）', () => {
+    const p = project([bnote(0, 0.5, 5, 0, BASS5_STANDARD_TUNING)], { instrument: 'bass', tuning: BASS5_STANDARD_TUNING.slice() });
+    expect(parseProject(serializeProject(p))).toEqual(p);
+  });
+  it('弦番号はチューニングの弦の数まで', () => {
+    const bad = { instrument: 'bass', tuning: BASS_STANDARD_TUNING, notes: [{ pitch: 40, start: 0, duration: 1, string: 5, fret: 0 }] };
+    expect(() => parseProject(JSON.stringify(bad))).toThrow(/string は 1〜4/);
+  });
+  it('チューニングは 4〜7 本', () => {
+    expect(() => parseProject(JSON.stringify({ tuning: [43, 38, 33], notes: [] }))).toThrow(/tuning/);
+    expect(() => parseProject(JSON.stringify({ tuning: [64, 59, 55, 50, 45, 40, 35, 30], notes: [] }))).toThrow(/tuning/);
+    expect(parseProject(JSON.stringify({ tuning: [64, 59, 55, 50, 45, 40, 35], notes: [] })).tuning).toHaveLength(7);
+  });
+  it('おかしな instrument はエラー、なければギター扱い（instrument は付けない）', () => {
+    expect(() => parseProject(JSON.stringify({ instrument: 'drums', notes: [] }))).toThrow(/instrument/);
+    const g = parseProject(JSON.stringify({ notes: [] }));
+    expect(g.instrument).toBeUndefined();
+    expect(g.tuning).toEqual(STANDARD_TUNING);
+  });
+  it('bass でチューニングが書かれていなければ 4弦レギュラー', () => {
+    const b = parseProject(JSON.stringify({ instrument: 'bass', notes: [] }));
+    expect(b.tuning).toEqual(BASS_STANDARD_TUNING);
   });
 });

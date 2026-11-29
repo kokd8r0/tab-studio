@@ -4,6 +4,8 @@ import type { TabNote } from '../core/types';
 
 export interface FretboardProps {
   notes: TabNote[];
+  /** 弦の本数（ギター6・ベース4〜5） */
+  strings?: number;
   capo: number;
   /** 強調する音（選んだ音） */
   highlightId?: string | null;
@@ -12,7 +14,8 @@ export interface FretboardProps {
 
 const MARKS = [3, 5, 7, 9, 15, 17];
 
-export function Fretboard({ notes, capo, highlightId, title }: FretboardProps) {
+export function Fretboard({ notes, strings = 6, capo, highlightId, title }: FretboardProps) {
+  const list = Array.from({ length: strings }, (_, i) => i + 1);
   // 表示するフレットの範囲：押さえている位置が入るように、9フレットぶんを動かす
   const fretted = notes.filter((n) => n.fret > 0).map((n) => n.fret);
   const span = 9;
@@ -31,7 +34,7 @@ export function Fretboard({ notes, capo, highlightId, title }: FretboardProps) {
   const top = 18;
   const bottom = 18;
   const fw = (W - left - right) / span;
-  const sy = (H - top - bottom) / 5;
+  const sy = (H - top - bottom) / (strings - 1);
   const xFret = (f: number) => left + (f - first + 1) * fw; // f フレットの右の線
   const xNote = (f: number) => (f === 0 ? left - 22 : xFret(f) - fw / 2);
   const yStr = (s: number) => top + (s - 1) * sy;
@@ -46,11 +49,11 @@ export function Fretboard({ notes, capo, highlightId, title }: FretboardProps) {
           .map((f) =>
             f % 12 === 0 ? (
               <g key={f}>
-                <circle cx={xFret(f) - fw / 2} cy={yStr(2) + sy / 2} r="5" fill="var(--inlay)" />
-                <circle cx={xFret(f) - fw / 2} cy={yStr(4) + sy / 2} r="5" fill="var(--inlay)" />
+                <circle cx={xFret(f) - fw / 2} cy={yStr(Math.max(1, Math.round(strings / 2) - 1)) + sy / 2} r="5" fill="var(--inlay)" />
+                <circle cx={xFret(f) - fw / 2} cy={yStr(Math.min(strings - 1, Math.round(strings / 2) + 1)) + sy / 2} r="5" fill="var(--inlay)" />
               </g>
             ) : (
-              <circle key={f} cx={xFret(f) - fw / 2} cy={yStr(3) + sy / 2} r="5" fill="var(--inlay)" />
+              <circle key={f} cx={xFret(f) - fw / 2} cy={(yStr(1) + yStr(strings)) / 2} r="5" fill="var(--inlay)" />
             ),
           )}
         {/* ナット（1フレットから表示しているとき）またはフレット線 */}
@@ -63,10 +66,10 @@ export function Fretboard({ notes, capo, highlightId, title }: FretboardProps) {
             {first + i}
           </text>
         ))}
-        {[1, 2, 3, 4, 5, 6].map((s) => (
-          <line key={s} x1={left - 34} x2={W - right} y1={yStr(s)} y2={yStr(s)} stroke="var(--string)" strokeWidth={0.8 + s * 0.35} />
+        {list.map((s) => (
+          <line key={s} x1={left - 34} x2={W - right} y1={yStr(s)} y2={yStr(s)} stroke="var(--string)" strokeWidth={0.8 + (s * 2.1) / strings} />
         ))}
-        {[1, 2, 3, 4, 5, 6].map((s) => (
+        {list.map((s) => (
           <text key={'s' + s} x={6} y={yStr(s) + 4} fontSize="11" fill="var(--sub)" fontFamily="Figtree, sans-serif">
             {s}
           </text>

@@ -1,9 +1,10 @@
 // MusicXML 4.0（partwise）書き出し。
-// TAB 譜だけの1パート "Guitar"。音の高さは「実際に鳴る音（実音）」で書く。
+// TAB 譜だけの1パート "Guitar"（ベースなら "Bass"）。音の高さは「実際に鳴る音（実音）」で書く。
+// 線の数（staff-lines）と staff-tuning の数は、弦の数（チューニング配列の長さ）にそろえる。
 // （ギターの五線譜はふつう1オクターブ上に書くが、ここでは五線譜を作らないので
 //   <transpose> は付けない。staff-tuning も実音なので、全体がそろっている）
 
-import type { Project } from '../types';
+import { instrumentOf, type Project } from '../types';
 import { buildMeasures, type MEvent } from './rhythm';
 
 const GRID = 4; // 1拍 = 4ティック（16分音符まで）。divisions もこの値
@@ -83,11 +84,14 @@ export function toMusicXML(project: Project): string {
   const today = new Date().toISOString().slice(0, 10);
   const title = project.title?.trim() || 'Untitled';
 
-  // staff-tuning：line 1 = いちばん低い弦（6弦）
+  const nStrings = project.tuning.length;
+  const isBass = instrumentOf(project) === 'bass';
+
+  // staff-tuning：line 1 = いちばん低い弦（ギターは6弦、4弦ベースは4弦）
   const tuningXml: string[] = [];
-  for (let line = 1; line <= 6; line++) {
-    const stringNo = 7 - line;
-    const midi = project.tuning[stringNo - 1] ?? 40;
+  for (let line = 1; line <= nStrings; line++) {
+    const stringNo = nStrings + 1 - line;
+    const midi = project.tuning[stringNo - 1];
     tuningXml.push(`            <staff-tuning line="${line}">${pitchXml('tuning', midi)}</staff-tuning>`);
   }
 
@@ -104,9 +108,14 @@ export function toMusicXML(project: Project): string {
   out.push('  </identification>');
   out.push('  <part-list>');
   out.push('    <score-part id="P1">');
-  out.push('      <part-name>Guitar</part-name>');
-  out.push('      <score-instrument id="P1-I1"><instrument-name>Acoustic Guitar (steel)</instrument-name></score-instrument>');
-  out.push('      <midi-instrument id="P1-I1"><midi-channel>1</midi-channel><midi-program>26</midi-program></midi-instrument>');
+  // midi-program は 1始まりの GM 番号（26 = アコギ（スチール弦）、34 = エレキベース（指弾き））
+  out.push(`      <part-name>${isBass ? 'Bass' : 'Guitar'}</part-name>`);
+  out.push(
+    `      <score-instrument id="P1-I1"><instrument-name>${isBass ? 'Electric Bass (finger)' : 'Acoustic Guitar (steel)'}</instrument-name></score-instrument>`,
+  );
+  out.push(
+    `      <midi-instrument id="P1-I1"><midi-channel>1</midi-channel><midi-program>${isBass ? 34 : 26}</midi-program></midi-instrument>`,
+  );
   out.push('    </score-part>');
   out.push('  </part-list>');
   out.push('  <part id="P1">');
@@ -118,9 +127,10 @@ export function toMusicXML(project: Project): string {
       out.push(`        <divisions>${GRID}</divisions>`);
       out.push('        <key><fifths>0</fifths></key>');
       out.push(`        <time><beats>${beats}</beats><beat-type>${beatType}</beat-type></time>`);
-      out.push('        <clef><sign>TAB</sign><line>5</line></clef>');
+      // TAB 記号の位置：上から2本目の線（6本線なら line 5、4本線なら line 3）
+      out.push(`        <clef><sign>TAB</sign><line>${Math.max(1, nStrings - 1)}</line></clef>`);
       out.push('        <staff-details>');
-      out.push('          <staff-lines>6</staff-lines>');
+      out.push(`          <staff-lines>${nStrings}</staff-lines>`);
       out.push(...tuningXml);
       if (project.capo > 0) out.push(`          <capo>${project.capo}</capo>`);
       out.push('        </staff-details>');

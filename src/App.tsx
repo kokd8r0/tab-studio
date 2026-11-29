@@ -1,22 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NoteEvent, Project, TabNote } from './core/types';
-import { STANDARD_TUNING, MAX_FRET } from './core/types';
+import { STANDARD_TUNING, GUITAR_TUNINGS, BASS_TUNINGS, maxFretFor, instrumentOf, defaultTuningFor, type Instrument } from './core/types';
 import { assignTab, reassignOne, pitchName } from './core/tab';
-import { TabView, TAB_HEIGHT } from './ui/TabView';
+import { TabView, tabHeight } from './ui/TabView';
 import { Fretboard } from './ui/Fretboard';
 import { Tuner } from './ui/Tuner';
+import { decodeMono, mixToWav, applyPreset, effectiveGain, asAudioBufferLike, MIX_RATE, type StemTrack, type MixPreset } from './ui/mixer';
 import { chordTimeline, estimateTempoAndOffset } from './core/music';
 import { saveProject, listProjects, deleteProject, saveAudio, loadAudio } from './ui/storage';
 import { saveFile, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
-const TUNINGS: { name: string; t: number[] }[] = [
-  { name: 'レギュラー（E-A-D-G-B-E）', t: STANDARD_TUNING },
-  { name: 'ドロップD（D-A-D-G-B-E）', t: [64, 59, 55, 50, 45, 38] },
-  { name: '半音下げ（E♭）', t: STANDARD_TUNING.map((n) => n - 1) },
-  { name: '全音下げ（D）', t: STANDARD_TUNING.map((n) => n - 2) },
-];
 
 const MAX_ANALYZE_SEC = 90;
 
@@ -72,6 +67,10 @@ export default function App() {
   const [selMode, setSelMode] = useState(false);
   const [selRange, setSelRange] = useState<{ start: number; end: number } | null>(null);
   const [showBoard, setShowBoard] = useState(true);
+  // パート（ステム）：Colab で分けた音を読み込んだときだけ使う
+  const [stems, setStems] = useState<StemTrack[] | null>(null);
+  const [analyzePart, setAnalyzePart] = useState<string>('mix');
+  const pendingResume = useRef<number | null>(null);
   const [tab, setTab] = useState<MainTab>('source');
   const engineRef = useRef<{ stop: () => void } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(120);
@@ -140,6 +139,8 @@ export default function App() {
   };
   const patch = (fields: Partial<Project>) => setProject((p) => ({ ...p, ...fields, updatedAt: Date.now() }));
 
+  const maxFret = maxFretFor(instrumentOf(project));
+  const tuningPresets = instrumentOf(project) === 'bass' ? BASS_TUNINGS : GUITAR_TUNINGS;
   const selected = useMemo(() => project.notes.find((n) => n.id === selectedId) ?? null, [project.notes, selectedId]);
 
   // ---- 再生 ----
@@ -336,6 +337,84 @@ export default function App() {
   }, [listen, speed, loopOn, stepUp, loopBars.from, loopBars.to, metroOn, countIn]);
 
   // ---- ファイル読み込み ----
+  /** 複数のファイル（パートごとのWAV）か ZIP を選んだとき */
+  const onFiles = async (list: File[]) => {
+    if (list.length === 1 && !/\.zip$/i.test(list[0].name) && list[0].type !== 'application/zip') return onFile(list[0]);
+    try {
+      const st = await import('./core/stems');
+      const pkg = list.length === 1 ? await st.loadStemsZip(list[0]) : await st.stemsFromFiles(list);
+      await loadStems(pkg);
+    } catch (e) {
+      setBusy(null);
+      setMsg('パートのファイルを読み込めませんでした：' + (e instanceof Error ? e.message : String(e)));
+    }
+  };
+
+  /** Colab で分けたパートを読み込み、音量を分けられるようにする */
+  const loadStems = async (pkg: import('./core/stems').StemsPackage, base?: Project) => {
+    const keepProject = !!base;
+    const usable = pkg.stems.filter((x) => x.audio && !x.silent);
+    if (!usable.length) throw new Error('音の入ったパートがありません');
+    const tracks: StemTrack[] = [];
+    for (let i = 0; i < usable.length; i++) {
+      const x = usable[i];
+      setBusy({ ratio: (i + 0.5) / usable.length, label: `パートを読み込み中… ${i + 1}/${usable.length}（${x.label}）` });
+      tracks.push({ name: x.name, label: x.label, data: await decodeMono(x.audio!), original: x.audio, gain: 1, mute: false, solo: false });
+    }
+    setBusy(null);
+    stopAll();
+    const mix = mixToWav(tracks);
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    audioBlobRef.current = mix;
+    decodedRef.current = null;
+    rawRef.current = null;
+    setAudioUrl(URL.createObjectURL(mix));
+    setStems(tracks);
+    setAnalyzePart(tracks.some((t) => t.name === 'guitar') ? 'guitar' : tracks[0].name);
+    const audioName = `${pkg.title || '曲'}（${tracks.length}パート）`;
+    const cur = base ?? project;
+    const p = keepProject || cur.notes.length ? { ...cur, audioName } : { ...newProject(pkg.title || '新しい曲'), audioName };
+    setProject(p);
+    if (!keepProject) {
+      // 次に開いたときのために、パートを端末に保存する
+      void saveAudio(p.id, mix);
+      void saveAudio(`${p.id}:stems`, new Blob([JSON.stringify({ title: pkg.title, stems: tracks.map((t) => ({ name: t.name, label: t.label })) })], { type: 'application/json' }));
+      for (const t of tracks) void saveAudio(`${p.id}:stem:${t.name}`, t.original ?? new Blob());
+    }
+    void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
+    if (pkg.tempoBpm && !keepProject) setProject((q) => ({ ...q, bpm: pkg.tempoBpm! }));
+    setMsg(
+      `${tracks.length}つのパートを読み込みました（${tracks.map((t) => t.label).join('・')}）。音量はTABタブの「パートの音量」で変えられます` +
+        (pkg.trimStartSec ? `。Colabで ${fmt(pkg.trimStartSec)} から切り出した音です` : '') +
+        (pkg.warnings.length ? `（注意：${pkg.warnings.join('／')}）` : ''),
+    );
+  };
+
+  // パートの音量を変えたら、少し待ってから混ぜ直す（再生中なら、その位置から続ける）
+  const stemsKey = stems?.map((t) => `${t.name}:${t.gain.toFixed(2)}:${t.mute ? 1 : 0}:${t.solo ? 1 : 0}`).join('|') ?? '';
+  const firstMix = useRef(true);
+  useEffect(() => {
+    if (!stems) return;
+    if (firstMix.current) {
+      firstMix.current = false;
+      return;
+    }
+    const h = setTimeout(() => {
+      const was = !!engineRef.current;
+      const at = time;
+      if (was) stopAll();
+      const mix = mixToWav(stems);
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      audioBlobRef.current = mix;
+      decodedRef.current = null;
+      if (was) pendingResume.current = at;
+      setAudioUrl(URL.createObjectURL(mix));
+    }, 250);
+    return () => clearTimeout(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stemsKey]);
+  const setTrack = (name: string, f: (t: StemTrack) => StemTrack) => setStems((ss) => (ss ? ss.map((t) => (t.name === name ? f(t) : t)) : ss));
+
   const onFile = async (f: File) => {
     const name = f.name.toLowerCase();
     setMsg('');
@@ -381,6 +460,8 @@ export default function App() {
         }
       }
       // 音源
+      setStems(null);
+      setAnalyzePart('mix');
       if (audioUrl) URL.revokeObjectURL(audioUrl);
       audioBlobRef.current = src;
       decodedRef.current = decoded;
@@ -418,19 +499,20 @@ export default function App() {
     | { kind: 'single'; raw: import('./core/audio').RawOutput; samples: Float32Array; range: { start: number; end: number }; sens: number; minMs: number }
     | { kind: 'whole'; chunks: import('./core/audio').WholeResult['chunks']; range: { start: number; end: number }; sens: number; minMs: number };
   const rawRef = useRef<RawCache | null>(null);
-  const noteOpts = () => ({ onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: true });
+  // ベースのパートは、ギターより低い音も拾う
+  const noteOpts = () => ({ onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: analyzePart !== 'bass' && project.instrument !== 'bass' });
   /** AIの生の結果 → 音符（ゴースト除去つき）→ 自信の度合いを付ける */
   const notesWithConfidence = async (raw: import('./core/audio').RawOutput, samples: Float32Array, offset: number): Promise<NoteEvent[]> => {
     const audio = await import('./core/audio');
-    const notes = audio.notesFromRaw(raw, { onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: true }, offset, samples);
+    const notes = audio.notesFromRaw(raw, noteOpts(), offset, samples);
     const conf = audio.scoreConfidence(notes);
     return notes.map((n) => ({ ...n, confidence: conf.get(n.id) ?? audio.noteConfidence(n) }));
   };
   /** 今のTABの範囲内の音を、新しい音符で置きかえる（手で直した音は残す） */
-  const replaceInRange = (notes: NoteEvent[], range: { start: number; end: number }) => {
+  const replaceInRange = (notes: NoteEvent[], range: { start: number; end: number }, tuning = project.tuning) => {
     const keep = project.notes.filter((n) => n.locked || n.start < range.start || n.start >= range.end);
     const locked = keep.filter((n) => n.locked && n.start >= range.start && n.start < range.end);
-    const fresh = assignTab([...notes, ...locked], { tuning: project.tuning, capo: project.capo, locked });
+    const fresh = assignTab([...notes, ...locked], { tuning, capo: project.capo, locked });
     const outside = keep.filter((n) => !(n.start >= range.start && n.start < range.end));
     commitNotes([...outside, ...fresh]);
     return fresh;
@@ -449,6 +531,15 @@ export default function App() {
     const doubtful = fresh.filter((n) => isDoubtful(n)).length;
     setMsg(`今の設定で作り直しました：${fresh.length} 音${doubtful ? `（要確認 ${doubtful} 音）` : ''}`);
   };
+  /** ギター／ベースを切り替える（チューニングもその楽器の標準にする）。新しいチューニングを返す */
+  const switchInstrument = (inst: Instrument) => {
+    if (instrumentOf(project) === inst) return project.tuning;
+    const tuning = defaultTuningFor(inst);
+    patch({ instrument: inst, tuning });
+    return tuning;
+  };
+  /** 解析するパートに合った楽器のチューニング（ベースのパート → ベース、ほかの楽器のパート → ギター） */
+  const tuningForPart = () => (!stems || analyzePart === 'mix' ? project.tuning : switchInstrument(analyzePart === 'bass' ? 'bass' : 'guitar'));
   const analyze = async (whole = false) => {
     const blob = audioBlobRef.current;
     if (!blob) {
@@ -460,8 +551,15 @@ export default function App() {
     try {
       setBusy({ ratio: 0, label: '音源を読み込み中…' });
       const audio = await import('./core/audio');
-      if (!decodedRef.current) decodedRef.current = await audio.decodeFile(blob);
-      const buf = decodedRef.current!;
+      // パートを読み込んでいるときは、選んだパートの音を解析する
+      const part = stems && analyzePart !== 'mix' ? stems.find((t) => t.name === analyzePart) : null;
+      let buf: AudioBuffer;
+      if (part) buf = asAudioBufferLike(part.data, MIX_RATE) as unknown as AudioBuffer;
+      else {
+        if (!decodedRef.current) decodedRef.current = await audio.decodeFile(blob);
+        buf = decodedRef.current!;
+      }
+      const hadRange = !!project.range;
       let range = project.range ?? { start: 0, end: buf.duration };
       range = { start: Math.max(0, range.start), end: Math.min(buf.duration, range.end) };
       if (whole) range = { start: 0, end: buf.duration };
@@ -470,8 +568,8 @@ export default function App() {
         const res = await audio.analyzeWhole(buf, noteOpts(), (r, label) => setBusy({ ratio: 0.02 + r * 0.95, label: label || '全体を解析中…' }), ac.signal, range);
         rawRef.current = { kind: 'whole', chunks: res.chunks, range, sens, minMs };
         setBusy({ ratio: 0.98, label: '弦とフレットを決めています…' });
-        const fresh = replaceInRange(res.notes, range);
-        setProject((p) => ({ ...p, range: whole ? undefined : range }));
+        const fresh = replaceInRange(res.notes, range, tuningForPart());
+        setProject((p) => ({ ...p, range: whole || !hadRange ? undefined : range }));
         setTab('tab');
         const doubtful = fresh.filter((n) => isDoubtful(n)).length;
         setMsg(`${fmt(range.end - range.start)} ぶんを解析して ${fresh.length} 音を見つけました${doubtful ? `（要確認 ${doubtful} 音）` : ''}`);
@@ -486,8 +584,8 @@ export default function App() {
       setBusy({ ratio: 0.97, label: '弦とフレットを決めています…' });
       const notes = await notesWithConfidence(raw, samples, range.start);
       // 範囲外の音と、手で直した音は残す
-      const fresh = replaceInRange(notes, range);
-      setProject((p) => ({ ...p, range: whole ? undefined : range }));
+      const fresh = replaceInRange(notes, range, tuningForPart());
+      setProject((p) => ({ ...p, range: whole || !hadRange ? undefined : range }));
       setTab('tab');
       const doubtful = fresh.filter((n) => isDoubtful(n)).length;
       setMsg(`${fresh.length} 音を見つけました${doubtful ? `（要確認 ${doubtful} 音）` : ''}。違うところはタップして直せます`);
@@ -525,7 +623,7 @@ export default function App() {
   const setString = (s: number) =>
     editSel((n) => {
       const f = n.pitch - open(s);
-      if (f >= 0 && f <= MAX_FRET) return { ...n, string: s, fret: f }; // 同じ音のまま弦を変える
+      if (f >= 0 && f <= maxFret) return { ...n, string: s, fret: f }; // 同じ音のまま弦を変える
       return { ...n, string: s, pitch: open(s) + n.fret }; // 届かない時はフレットはそのまま
     });
   const beat = 60 / project.bpm;
@@ -632,6 +730,12 @@ export default function App() {
     const r = await saveFile(name, b);
     setMsg(r === 'saved' ? `「${name}」を保存しました` : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません');
   };
+  const saveStem = async (t: StemTrack) => {
+    const name = `${fileBase}_${t.label}.wav`;
+    const blob = t.original && t.original.size ? t.original : mixToWav([{ ...t, gain: 1, mute: false, solo: false }]);
+    const r = await saveFile(name, blob);
+    setMsg(r === 'saved' ? `「${name}」を保存しました` : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません');
+  };
   const copyXml = async () => {
     const ex = await import('./core/export');
     try {
@@ -672,6 +776,23 @@ export default function App() {
     rawRef.current = null;
     setAudioUrl(blob ? URL.createObjectURL(blob) : null);
     setPanel('none');
+    setStems(null);
+    setAnalyzePart('mix');
+    // パートが保存されていれば、それも読み込む
+    try {
+      const meta = await loadAudio(`${p.id}:stems`);
+      if (meta && meta.size) {
+        const info = JSON.parse(await meta.text()) as { title: string; stems: { name: string; label: string }[] };
+        const list = [];
+        for (const x of info.stems) {
+          const a = await loadAudio(`${p.id}:stem:${x.name}`);
+          if (a && a.size) list.push({ name: x.name, label: x.label, audio: a, midi: null, silent: false });
+        }
+        if (list.length) await loadStems({ title: info.title, stems: list, source: 'filenames', warnings: [] }, p);
+      }
+    } catch {
+      /* パートがなくても普通に開く */
+    }
     setMsg(blob ? `「${p.title}」を開きました` : `「${p.title}」を開きました（音源は保存されていません）`);
     setTab(p.notes.length ? 'tab' : 'source');
   };
@@ -744,6 +865,7 @@ export default function App() {
               <span className="chip-s">♩={Math.round(project.bpm)}</span>
               <span className="chip-s">{project.timeSig.join('/')}</span>
               {project.capo > 0 && <span className="chip-s">カポ{project.capo}</span>}
+              {instrumentOf(project) === 'bass' && <span className="chip-s">ベース{project.tuning.length}弦</span>}
             </div>
           </div>
         </div>
@@ -804,14 +926,30 @@ export default function App() {
         ref={fileRef}
         type="file"
         hidden
-        accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.mov,.mp4,.m4v,.mid,.midi,.json"
+        accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.mov,.mp4,.m4v,.mid,.midi,.json,.zip,application/zip"
+        multiple
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void onFile(f);
+          const fs = e.target.files ? [...e.target.files] : [];
+          if (fs.length) void onFiles(fs);
           e.target.value = '';
         }}
       />
-      {audioUrl && <audio ref={audioRef} src={audioUrl} preload="metadata" onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)} />}
+      {audioUrl && (
+        <audio
+          ref={audioRef}
+          src={audioUrl}
+          preload="auto"
+          onLoadedMetadata={(e) => {
+            setDuration(e.currentTarget.duration);
+            const r = pendingResume.current;
+            if (r != null) {
+              pendingResume.current = null;
+              e.currentTarget.currentTime = r;
+              startRef.current(r);
+            }
+          }}
+        />
+      )}
 
       {/* ================= TAB（主役） ================= */}
       {tab === 'tab' && (
@@ -852,7 +990,7 @@ export default function App() {
               </button>
             </div>
           </div>
-          <div className="tabwrap" style={{ minHeight: TAB_HEIGHT }}>
+          <div className="tabwrap" style={{ minHeight: tabHeight(project.tuning.length) }}>
             <TabView project={project} duration={songLen} pxPerSec={pxPerSec} playhead={time} playing={playing} selectedId={selectedId} addMode={addMode} dark={dark} isDoubtful={isDoubtful} loop={loopRegion} focusTime={focusTime} onSelect={setSelectedId} onAdd={addNote} onSeek={seek} onScrubStart={scrubStart} onScrub={scrub} onScrubEnd={scrubEnd} chords={chordList} hideAhead={hideAhead} selMode={selMode} selRange={selRange} onSelRange={(r) => { setSelRange(r); setSelectedId(null); }} barRangeAt={(t) => { const b = barAt(t); return { start: barStart(b), end: barStart(b + 1) }; }} />
           </div>
           {!project.notes.length ? (
@@ -872,10 +1010,49 @@ export default function App() {
           {showBoard && project.notes.length > 0 && (
             <Fretboard
               notes={boardNotes}
+              strings={project.tuning.length}
               capo={project.capo}
               highlightId={selectedId}
               title={selected ? '選んだ音の場所' : playing ? '今鳴っている音' : boardNotes.length ? `${fmt(time)} の音` : '再生すると、鳴っている音がここに出ます'}
             />
+          )}
+
+          {stems && (
+            <section className="card mixer">
+              <h2>パートの音量</h2>
+              <div className="row wrap presets">
+                {(
+                  [
+                    ['all', '全部'],
+                    ['noGuitar', 'ギター抜き'],
+                    ['noVocals', '歌なし'],
+                    ['guitarOnly', 'ギターだけ'],
+                    ['drumsOnly', 'ドラムだけ'],
+                  ] as [MixPreset, string][]
+                ).map(([k, l]) => (
+                  <button key={k} className="chip" onClick={() => setStems((ss) => (ss ? applyPreset(ss, k) : ss))}>
+                    {l}
+                  </button>
+                ))}
+              </div>
+              {stems.map((t) => {
+                const g = effectiveGain(t, stems);
+                return (
+                  <div key={t.name} className={g > 0 ? 'mixrow' : 'mixrow off'}>
+                    <span className="mlabel">{t.label}</span>
+                    <button className={t.solo ? 'ms on solo' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, solo: !x.solo }))} aria-pressed={t.solo}>
+                      ソロ
+                    </button>
+                    <button className={t.mute ? 'ms on' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, mute: !x.mute }))} aria-pressed={t.mute}>
+                      消音
+                    </button>
+                    <input type="range" min={0} max={1.5} step={0.05} value={t.gain} onChange={(e) => setTrack(t.name, (x) => ({ ...x, gain: +e.target.value }))} aria-label={`${t.label}の音量`} />
+                    <span className="tnum mval">{Math.round(g * 100)}%</span>
+                  </div>
+                );
+              })}
+              <p className="muted small">下の再生バーで「原曲」を選ぶと、この組み合わせで流れます。変えると音を混ぜ直すので、少しだけ待ちます。</p>
+            </section>
           )}
 
           <section className="card practice">
@@ -964,7 +1141,7 @@ export default function App() {
               </h2>
               <button onClick={() => fileRef.current?.click()}>ファイルを選ぶ</button>
             </div>
-            <p className="muted small">{project.audioName ? `♪ ${project.audioName}（${fmt(duration)}）` : 'MP3・M4A・WAV（音源）、MOV・MP4（動画→音だけ取り出します）、MIDI（Colabで作ったもの）、保存した .json が読み込めます'}</p>
+            <p className="muted small">{project.audioName ? `♪ ${project.audioName}（${fmt(duration)}）` : 'MP3・M4A・WAV（音源）、MOV・MP4（動画→音だけ取り出します）、Colabで分けたパートのZIP、MIDI、保存した .json が読み込めます'}</p>
             {audioUrl && (
               <>
                 <div className="seekwrap">
@@ -1008,6 +1185,20 @@ export default function App() {
                 </div>
               )}
             </div>
+            {stems && (
+              <div className="partsel">
+                <span className="lbl">譜面にするパート</span>
+                <div className="row wrap">
+                  {[{ name: 'mix', label: '全部の音' }, ...stems.filter((t) => t.name !== 'drums')].map((t) => (
+                    <button key={t.name} className={analyzePart === t.name ? 'chip on' : 'chip'} onClick={() => setAnalyzePart(t.name)}>
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                {analyzePart === 'bass' && <p className="muted small">ベースは、ベース用のTAB譜（4弦）にします。</p>}
+                {(analyzePart === 'vocals' || analyzePart === 'piano') && <p className="muted small">メロディをギターで弾けるTAB譜にします（ピアノの和音は、ギターで押さえられる音だけ残ります）。</p>}
+              </div>
+            )}
             <div className="sliders">
               <label>
                 <span>音の拾いやすさ</span>
@@ -1039,12 +1230,12 @@ export default function App() {
                 <span>{busy.label}</span>
               </div>
             )}
-            <p className="muted small">鳴り続けている音を弾き直しと間違えた音や、倍音のまちがいは自動で取り除きます。歌やドラムが入った曲は、Colabでギターだけを抜き出してから読み込むと精度が上がります（下の「使い方」）。</p>
+            <p className="muted small">鳴り続けている音を弾き直しと間違えた音や、倍音のまちがいは自動で取り除きます。歌やドラムが入った曲は、Colabでパートに分けてから読み込むと精度が上がります（下の「使い方」）。</p>
           </section>
 
           <section className="card help">
             <details>
-              <summary>使い方とColabでギターだけ抜き出す方法</summary>
+              <summary>使い方とColabで曲をパートに分ける方法</summary>
               <ol>
                 <li>「ファイルを選ぶ」で曲を読み込み、範囲を決めて「範囲を解析」（または「曲全体」）。AI（Spotify の Basic Pitch）が音を見つけ、弦とフレットを自動で決めます。</li>
                 <li>「TAB」タブで数字をタップすると直せます。手で直した音は青くなり、「決め直す」をしても変わりません。赤い枠の音はAIの自信がない音なので、「要確認 ▶」で順番に見直せます。</li>
@@ -1052,17 +1243,17 @@ export default function App() {
                 <li>「設定」でテンポと「1小節目の頭」を合わせると、小節線が曲に合います。</li>
               </ol>
               <p>
-                <b>歌やドラム入りの曲は</b>、Google Colab（無料）でギターだけを抜き出すと精度が上がります。下のボタンでノートブックを保存し、
+                <b>歌やドラム入りの曲は</b>、Google Colab（無料）で ボーカル・ドラム・ベース・ギター・ピアノ・その他 の6つのパートに分けられます。下のボタンでノートブックを保存し、
                 <a href="https://colab.research.google.com/" target="_blank" rel="noreferrer">
                   colab.research.google.com
                 </a>{' '}
-                の「アップロード」で開きます。▶を上から順に押し、できた <code>guitar.mid</code>（すぐ使える）か <code>guitar.wav</code>（このアプリで解析）を読み込んでください。
+                の「アップロード」で開きます。▶を上から順に押すと <code>曲名_stems.zip</code> ができるので、そのZIPをこのアプリでそのまま開いてください（解凍しなくてOK）。パートごとの音量を変えたり、ベースやボーカルのパートを譜面にしたりできます。
               </p>
               <button
                 onClick={async () => {
                   try {
                     const txt = await (await fetch('./colab-notebook.json')).text();
-                    const r = await saveFile('TAB_Studio_ギター抜き出し.ipynb', new Blob([txt], { type: 'application/x-ipynb+json' }));
+                    const r = await saveFile('TAB_Studio_パート分け.ipynb', new Blob([txt], { type: 'application/x-ipynb+json' }));
                     setMsg(r === 'saved' ? 'ノートブックを保存しました' : '保存できませんでした');
                   } catch {
                     setMsg('保存できませんでした');
@@ -1127,9 +1318,26 @@ export default function App() {
                 </select>
               </label>
               <label className="field span2">
+                <span>楽器</span>
+                <div className="seg instseg" role="group" aria-label="楽器">
+                  {(['guitar', 'bass'] as Instrument[]).map((k) => (
+                    <button
+                      key={k}
+                      className={instrumentOf(project) === k ? 'on' : ''}
+                      onClick={() => {
+                        switchInstrument(k);
+                        setMsg(k === 'bass' ? 'ベースのTAB譜にしました。TABタブの「弦・フレットを決め直す」で今の音もベース用になります' : 'ギターのTAB譜にしました');
+                      }}
+                    >
+                      {k === 'guitar' ? 'ギター（6弦）' : 'ベース'}
+                    </button>
+                  ))}
+                </div>
+              </label>
+              <label className="field span2">
                 <span>チューニング</span>
-                <select value={TUNINGS.findIndex((t) => t.t.join() === project.tuning.join())} onChange={(e) => patch({ tuning: TUNINGS[+e.target.value].t })}>
-                  {TUNINGS.map((t, i) => (
+                <select value={tuningPresets.findIndex((t) => t.tuning.join() === project.tuning.join())} onChange={(e) => patch({ tuning: tuningPresets[+e.target.value].tuning.slice() })}>
+                  {tuningPresets.map((t, i) => (
                     <option key={i} value={i}>
                       {t.name}
                     </option>
@@ -1171,12 +1379,24 @@ export default function App() {
               </button>
               <button onClick={() => void doExport('json')}>作業ファイル（.json）</button>
               <button onClick={() => void saveAudioOnly()} disabled={!audioBlobRef.current}>
-                音声だけを保存
+                {stems ? '今の音量で混ぜた音を保存' : '音声だけを保存'}
               </button>
               <button className="ghost" onClick={() => void copyXml()} disabled={!project.notes.length}>
                 MusicXMLをコピー
               </button>
             </div>
+            {stems && (
+              <div className="stemsave">
+                <span className="lbl">パートごとに保存</span>
+                <div className="row wrap">
+                  {stems.map((t) => (
+                    <button key={t.name} className="small" onClick={() => void saveStem(t)}>
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <p className="muted small">編集内容はこの端末に自動で保存されます（右上の「保存した曲」）。別の端末に移すときは作業ファイルを使います。</p>
           </section>
         </main>
@@ -1266,14 +1486,14 @@ export default function App() {
               <span className="lbl">フレット</span>
               <div className="stepper">
                 <button onClick={() => setFret(Math.max(0, selected.fret - 1))} aria-label="フレットを下げる">−</button>
-                <input type="number" inputMode="numeric" min={0} max={MAX_FRET} value={selected.fret} onChange={(e) => setFret(Math.max(0, Math.min(MAX_FRET, Math.round(+e.target.value || 0))))} aria-label="フレット" />
-                <button onClick={() => setFret(Math.min(MAX_FRET, selected.fret + 1))} aria-label="フレットを上げる">＋</button>
+                <input type="number" inputMode="numeric" min={0} max={maxFret} value={selected.fret} onChange={(e) => setFret(Math.max(0, Math.min(maxFret, Math.round(+e.target.value || 0))))} aria-label="フレット" />
+                <button onClick={() => setFret(Math.min(maxFret, selected.fret + 1))} aria-label="フレットを上げる">＋</button>
               </div>
             </div>
             <div className="grp">
               <span className="lbl">弦</span>
               <div className="strings">
-                {[1, 2, 3, 4, 5, 6].map((s) => (
+                {project.tuning.map((_, i) => i + 1).map((s) => (
                   <button key={s} className={s === selected.string ? 'on' : ''} onClick={() => setString(s)} aria-label={`${s}弦`}>
                     {s}
                   </button>
