@@ -29,7 +29,7 @@ export interface AsciiTabOptions {
 const NOTE_PC: Record<string, number> = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
 
 /** 弦の数ごとの「ふつうのチューニング」 */
-function standardFor(n: number, instrument?: Instrument): Tuning {
+export function standardFor(n: number, instrument?: Instrument): Tuning {
   if (instrument === 'bass' || (!instrument && n <= 5)) {
     if (n === 5) return BASS5_STANDARD_TUNING.slice();
     if (n === 6) return [48, 43, 38, 33, 28, 23];
@@ -70,7 +70,7 @@ export function parseTabLine(raw: string): TabLine | null {
 }
 
 /** 弦の名前から開放弦の音（MIDI）を決める。標準の高さにいちばん近いオクターブを選ぶ */
-function pitchFromLabel(label: string, near: number): number | null {
+export function pitchFromLabel(label: string, near: number): number | null {
   const letter = NOTE_PC[label[0].toLowerCase()];
   if (letter === undefined) return null;
   const acc = label.slice(1);

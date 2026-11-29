@@ -80,7 +80,7 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
         setErr('TAB譜を読み取れませんでした。TABの部分が大きく写った写真で試してください');
         return;
       }
-      r.score.warnings.unshift('写真から読み取ったTAB譜です。リズムや数字がちがう所は直してください');
+      r.score.warnings.unshift('写真から読み取ったTAB譜です。ちがう所は直してください');
       onScore(r.score, files[0]?.name ?? '写真');
     } catch (e) {
       if (!ac.signal.aborted) setErr(e instanceof Error ? e.message : String(e));
@@ -126,7 +126,7 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
                   {photo === null
                     ? '確認しています…'
                     : photo.ok
-                      ? `Claude が読み取ります（${photo.max}枚・ページまで）。最初に許可を聞かれます`
+                      ? 'Claude が音符の長さまで読み取ります（1ページ1〜2分）。最初に許可を聞かれます'
                       : 'claude.ai の中で開いたときだけ使えます'}
                 </small>
               </span>
