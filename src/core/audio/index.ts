@@ -38,5 +38,25 @@ export {
   CONFIDENCE_DOUBTFUL_THRESHOLD,
 } from './confidence';
 
+// 曲全体を自動で区切って解析する（約60秒ずつ・3秒重ね）。スライダー変更時は notesFromChunks で作り直す
+export {
+  planChunks,
+  analyzeWhole,
+  notesFromChunks,
+  stitchChunkNotes,
+  estimateWholeMemoryMB,
+  WHOLE_DEFAULTS,
+  MODEL_WINDOW_HOP_SEC,
+} from './whole';
+export type {
+  ChunkPlan,
+  PlanOptions,
+  WholeChunk,
+  WholeResult,
+  WholeRunOptions,
+  ChunkNotes,
+  StitchOptions,
+} from './whole';
+
 export { importMidi } from './midi';
 export type { ImportedMidi, ImportedMidiTrack } from './midi';

@@ -304,7 +304,9 @@ async function runModel(
   try {
     const nBatches = framed.shape[0];
     // 最終的に欲しいフレーム数（元の音の長さぶん）
-    const nOutputFramesOriginal = Math.floor(audio.length * (ANNOTATIONS_FPS / AUDIO_SAMPLE_RATE));
+    // 1フレーム = 256サンプル（22050/256 ≈ 86.13 フレーム/秒）。
+    // もとのライブラリは 86 で割っていたため、曲の最後の約0.7%が切り捨てられていた
+    const nOutputFramesOriginal = Math.floor(audio.length / 256);
     let calculated = 0;
 
     for (let i = 0; i < nBatches; i++) {

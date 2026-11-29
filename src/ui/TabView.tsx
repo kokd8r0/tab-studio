@@ -19,6 +19,16 @@ export interface TabViewProps {
   loop?: { start: number; end: number } | null;
   /** ここへスクロールしてほしい時刻（k が変わるたびに動く） */
   focusTime?: { t: number; k: number } | null;
+  /** コード名（和音の上に出す） */
+  chords?: { start: number; end: number; name: string }[];
+  /** 隠して弾く練習：再生位置より先の数字を隠す */
+  hideAhead?: boolean;
+  /** 範囲選択モード（TABをなぞって範囲を選ぶ） */
+  selMode?: boolean;
+  selRange?: { start: number; end: number } | null;
+  onSelRange?: (r: { start: number; end: number } | null, done: boolean) => void;
+  /** 小節番号 → その小節の範囲（秒）。範囲選択のタップで1小節を選ぶのに使う */
+  barRangeAt?: (t: number) => { start: number; end: number };
   onSelect: (id: string | null) => void;
   onAdd: (time: number, string: number) => void;
   onSeek: (time: number) => void;
@@ -31,7 +41,8 @@ export interface TabViewProps {
 const HEAD = 30; // 上の時間・小節番号の帯
 const GAP = 32; // 弦と弦の間隔
 const PAD = 18;
-export const TAB_HEIGHT = HEAD + GAP * 5 + PAD * 2 + 4;
+const CHORD = 18; // コード名を書く帯
+export const TAB_HEIGHT = HEAD + CHORD + GAP * 5 + PAD * 2 + 4;
 const LEFT = 46; // 左端の「TAB」表示ぶん
 const HANDLE_W = 36; // オレンジの線をつかめる幅
 
@@ -54,7 +65,7 @@ export function TabView(p: TabViewProps) {
     const sc = scrollRef.current;
     const cv = canvasRef.current;
     if (!sc || !cv) return;
-    const { project, pxPerSec, playhead, selectedId, dark, duration, playing, isDoubtful, loop } = propsRef.current;
+    const { project, pxPerSec, playhead, selectedId, dark, duration, playing, isDoubtful, loop, chords, hideAhead, selRange } = propsRef.current;
     const col = palette(dark);
     const dpr = window.devicePixelRatio || 1;
     const W = sc.clientWidth;
@@ -70,7 +81,7 @@ export function TabView(p: TabViewProps) {
     const x0 = sc.scrollLeft;
     const tAt = (x: number) => (x + x0 - LEFT) / pxPerSec;
     const xOf = (t: number) => LEFT + t * pxPerSec - x0;
-    const yOf = (s: number) => HEAD + PAD + (s - 1) * GAP;
+    const yOf = (s: number) => HEAD + CHORD + PAD + (s - 1) * GAP;
     const tMin = tAt(0) - 1;
     const tMax = tAt(W) + 1;
 
@@ -130,6 +141,29 @@ export function TabView(p: TabViewProps) {
       }
     }
 
+    // 選んだ範囲（オレンジの帯）
+    if (selRange) {
+      g.fillStyle = dark ? 'rgba(255,122,69,.16)' : 'rgba(255,77,18,.11)';
+      g.fillRect(xOf(selRange.start), HEAD, (selRange.end - selRange.start) * pxPerSec, H - HEAD);
+      g.fillStyle = col.play;
+      g.fillRect(xOf(selRange.start) - 1, HEAD, 2, H - HEAD);
+      g.fillRect(xOf(selRange.end) - 1, HEAD, 2, H - HEAD);
+    }
+
+    // コード名
+    if (chords?.length) {
+      g.font = '800 12px Figtree, "Zen Kaku Gothic New", sans-serif';
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      for (const ch of chords) {
+        if (ch.end < tMin || ch.start > tMax) continue;
+        const x = Math.max(LEFT, xOf(ch.start));
+        g.fillStyle = col.lock;
+        g.fillText(ch.name, x + 1, HEAD + CHORD / 2 + 1);
+      }
+      g.textBaseline = 'alphabetic';
+    }
+
     // 弦
     g.strokeStyle = col.line;
     g.lineWidth = 1;
@@ -158,12 +192,31 @@ export function TabView(p: TabViewProps) {
       const w = Math.max(14, g.measureText(label).width + 6);
       const sel = n.id === selectedId;
       const sounding = playing && playhead >= n.start && playhead < n.start + Math.max(0.12, Math.min(n.duration, 0.4));
+      // 隠して弾く練習：まだ弾いていない音は「?」にする（弦の位置だけ分かる）
+      if (hideAhead && !sel && n.start > playhead + 0.02) {
+        g.fillStyle = col.bg;
+        g.beginPath();
+        g.roundRect ? g.roundRect(x - 8, y - 9, 16, 18, 5) : g.rect(x - 8, y - 9, 16, 18);
+        g.fill();
+        g.fillStyle = col.sub;
+        g.font = '700 13px Figtree, system-ui, sans-serif';
+        g.fillText('?', x, y + 1);
+        continue;
+      }
+      const inSel = !!selRange && n.start >= selRange.start && n.start < selRange.end;
       g.fillStyle = sel ? col.sel : sounding ? col.play : col.bg;
       g.beginPath();
       g.roundRect ? g.roundRect(x - w / 2, y - 9, w, 18, 5) : g.rect(x - w / 2, y - 9, w, 18);
       g.fill();
+      if (inSel && !sel) {
+        g.strokeStyle = col.play;
+        g.lineWidth = 2;
+        g.beginPath();
+        g.roundRect ? g.roundRect(x - w / 2 - 1, y - 10, w + 2, 20, 6) : g.rect(x - w / 2 - 1, y - 10, w + 2, 20);
+        g.stroke();
+      }
       // AIの自信がない音は赤い枠
-      if (!sel && !sounding && isDoubtful?.(n)) {
+      if (!sel && !sounding && !inSel && isDoubtful?.(n)) {
         g.strokeStyle = col.doubt;
         g.lineWidth = 2;
         g.setLineDash([3, 2]);
@@ -270,7 +323,7 @@ export function TabView(p: TabViewProps) {
       p.onSeek(t);
       return;
     }
-    const s = Math.round((y - HEAD - PAD) / GAP) + 1;
+    const s = Math.round((y - HEAD - CHORD - PAD) / GAP) + 1;
     if (s < 1 || s > 6) return;
     // 近い音符を探す（指で押しやすいよう、左右22pxまで）
     let best: TabNote | null = null;
@@ -327,12 +380,46 @@ export function TabView(p: TabViewProps) {
     p.onScrubEnd?.(d.t);
   };
 
+  // 範囲選択：なぞった時間の範囲を選ぶ。動かさずにタップしたら、その小節を選ぶ
+  const selDrag = useRef<{ t0: number; x0: number; moved: boolean } | null>(null);
+  const onSelDown = (e: React.PointerEvent) => {
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    selDrag.current = { t0: timeAtClientX(e.clientX), x0: e.clientX, moved: false };
+  };
+  const onSelMove = (e: React.PointerEvent) => {
+    const d = selDrag.current;
+    const sc = scrollRef.current;
+    if (!d || !sc) return;
+    if (Math.abs(e.clientX - d.x0) > 6) d.moved = true;
+    if (!d.moved) return;
+    const rect = sc.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x > rect.width - 28) sc.scrollLeft += 10;
+    else if (x < LEFT + 10) sc.scrollLeft = Math.max(0, sc.scrollLeft - 10);
+    const t = timeAtClientX(e.clientX);
+    p.onSelRange?.({ start: Math.min(d.t0, t), end: Math.max(d.t0, t) }, false);
+  };
+  const onSelUp = (e: React.PointerEvent) => {
+    const d = selDrag.current;
+    selDrag.current = null;
+    if (!d) return;
+    if (!d.moved) {
+      const r = p.barRangeAt?.(d.t0);
+      p.onSelRange?.(r ?? null, true);
+      return;
+    }
+    const t = timeAtClientX(e.clientX);
+    p.onSelRange?.({ start: Math.min(d.t0, t), end: Math.max(d.t0, t) }, true);
+  };
+
   return (
     <div className="tabview-wrap">
       <div className="tabview" ref={scrollRef} onPointerUp={onPointer} role="application" aria-label="TAB譜">
         <canvas ref={canvasRef} className="tabcanvas" />
         <div style={{ width, height: 1 }} />
       </div>
+      {p.selMode && <div className="selband" style={{ top: HEAD, height: TAB_HEIGHT - HEAD }} onPointerDown={onSelDown} onPointerMove={onSelMove} onPointerUp={onSelUp} onPointerCancel={onSelUp} aria-label="範囲を選ぶ（なぞる／タップで1小節）" />}
       <div className="scrubband" style={{ height: HEAD }} onPointerDown={onDragDown(false)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置の帯（タップ・ドラッグで移動）" />
       <div ref={handleRef} className="phhandle" style={{ width: HANDLE_W, height: TAB_HEIGHT }} onPointerDown={onDragDown(true)} onPointerMove={onDragMove} onPointerUp={onDragUp} onPointerCancel={onDragUp} aria-label="再生位置（つかんで動かす）" />
     </div>

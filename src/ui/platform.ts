@@ -135,3 +135,32 @@ export function stopAllVoices(): void {
   }
   voices.clear();
 }
+
+// ---- メトロノームのクリック音 ----
+const clicks = new Set<OscillatorNode>();
+/** AudioContext の時刻 t に「カッ」と鳴らす。accent = 小節の1拍目（高く・大きく） */
+export function clickAt(c: AudioContext, t: number, accent: boolean, volume = 1): void {
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.type = 'square';
+  o.frequency.setValueAtTime(accent ? 2000 : 1400, t);
+  const amp = (accent ? 0.16 : 0.1) * volume;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(amp, t + 0.002);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+  o.connect(g).connect(c.destination);
+  o.start(t);
+  o.stop(t + 0.06);
+  clicks.add(o);
+  o.onended = () => clicks.delete(o);
+}
+export function stopAllClicks(): void {
+  for (const o of clicks) {
+    try {
+      o.stop();
+    } catch {
+      /* noop */
+    }
+  }
+  clicks.clear();
+}

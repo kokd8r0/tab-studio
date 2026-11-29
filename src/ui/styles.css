@@ -187,3 +187,28 @@ button.ok{background:var(--blue);border-color:var(--blue);color:#fff}
 .foot2 .grow{flex:1}
 .foot2 button{min-height:40px;padding:0 12px}
 .timing .fine{height:30px}
+.selband{position:absolute;left:0;right:0;touch-action:none;cursor:crosshair;z-index:2}
+.optlist{display:flex;flex-direction:column}
+.check.off{opacity:.5}
+.volrow{display:flex;align-items:center;gap:10px;padding-left:28px}
+.volrow input{flex:1;accent-color:var(--pick)}
+.rangeacts{gap:6px;margin-top:6px}
+:root{--board:#f6efe4;--fret:#b9b2a6;--inlay:#d9cfbf;--string:#8a8f99;--dot:#11151c}
+:root[data-theme=dark]{--board:#2a2620;--fret:#6d665c;--inlay:#4a443b;--string:#9aa4b5;--dot:#3a4250}
+.fretboard{margin:10px 0 0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:6px 8px 4px}
+.fretboard figcaption{margin:0 2px 2px}
+.fretboard svg{display:block;width:100%;height:auto}
+.warn{color:var(--danger)}
+.tunerbody{margin-top:10px;text-align:center}
+.tnote b{font:800 40px Figtree,"Zen Kaku Gothic New",sans-serif}
+.meter{position:relative;height:44px;margin:8px 4px 4px;border-radius:12px;background:linear-gradient(90deg,var(--soft),var(--card) 40%,var(--card) 60%,var(--soft));border:1px solid var(--line)}
+.meter .zone{position:absolute;left:45%;width:10%;top:0;bottom:0;background:rgba(0,160,90,.15)}
+.meter .needle{position:absolute;top:4px;bottom:4px;width:4px;margin-left:-2px;border-radius:2px;background:var(--pick);transition:left .08s linear}
+.meter .needle.ok{background:#00a05a}
+.meter .lo,.meter .hi{position:absolute;bottom:-20px;font-size:12px;color:var(--sub)}
+.meter .lo{left:0}.meter .hi{right:0}
+.verdict{font-weight:800;font-size:18px;margin-top:22px}
+.verdict.ok{color:#00a05a}
+@media (prefers-reduced-motion:reduce){.meter .needle{transition:none}}
+.autotempo{width:100%;margin-top:12px;background:var(--soft);border-color:var(--pick)}
+.nudge{gap:6px;margin-top:4px}
