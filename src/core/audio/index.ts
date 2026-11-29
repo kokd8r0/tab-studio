@@ -60,3 +60,6 @@ export type {
 
 export { importMidi } from './midi';
 export type { ImportedMidi, ImportedMidiTrack } from './midi';
+
+export { isVideoFile, encodeWav, extractAudioFromVideo, VIDEO_WARN_MB } from './video';
+export type { ExtractedAudio } from './video';

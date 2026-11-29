@@ -362,23 +362,41 @@ export default function App() {
         else setMidiChoice({ ...r, tracks: usable });
         return;
       }
+      // 動画なら、音だけを取り出して音声ファイル（WAV）にする
+      let src: Blob = f;
+      let srcName = f.name;
+      let decoded: AudioBuffer | null = null;
+      const audioMod = await import('./core/audio');
+      if (audioMod.isVideoFile(f)) {
+        const mb = f.size / 1024 / 1024;
+        setBusy({ ratio: 0.3, label: `動画から音を取り出しています…（${Math.round(mb)}MB）` });
+        if (mb > audioMod.VIDEO_WARN_MB) setMsg(`大きい動画（${Math.round(mb)}MB）なので、iPhoneだと時間がかかるか、止まることがあります`);
+        try {
+          const ex = await audioMod.extractAudioFromVideo(f);
+          src = ex.wav;
+          decoded = ex.buffer;
+          srcName = f.name.replace(/\.[^.]+$/, '') + '（動画の音）.wav';
+        } finally {
+          setBusy(null);
+        }
+      }
       // 音源
       if (audioUrl) URL.revokeObjectURL(audioUrl);
-      audioBlobRef.current = f;
-      decodedRef.current = null;
+      audioBlobRef.current = src;
+      decodedRef.current = decoded;
       rawRef.current = null;
-      setAudioUrl(URL.createObjectURL(f));
+      setAudioUrl(URL.createObjectURL(src));
       const title = project.notes.length ? project.title : f.name.replace(/\.[^.]+$/, '');
-      const p = project.notes.length ? { ...project, audioName: f.name } : { ...newProject(title), audioName: f.name };
+      const p = project.notes.length ? { ...project, audioName: srcName } : { ...newProject(title), audioName: srcName };
       setProject(p);
       if (!project.notes.length) {
         setPast([]);
         setFuture([]);
       }
-      void saveAudio(p.id, f);
+      void saveAudio(p.id, src);
       // AIの準備を先に始めておく（解析ボタンを押したときの待ち時間を減らす）
       void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
-      setMsg('音源を読み込みました。範囲を決めて「解析する」を押してください');
+      setMsg(decoded ? `動画から音を取り出しました（${fmt(decoded.duration)}）。範囲を決めて「解析する」を押してください` : '音源を読み込みました。範囲を決めて「解析する」を押してください');
     } catch (e) {
       setMsg('読み込めませんでした：' + (e instanceof Error ? e.message : String(e)));
     }
@@ -606,6 +624,14 @@ export default function App() {
       setBusy(null);
     }
   };
+  /** 読み込んだ音源（動画から取り出した音も）を、音声ファイルとして保存する */
+  const saveAudioOnly = async () => {
+    const b = audioBlobRef.current;
+    if (!b) return;
+    const name = project.audioName || fileBase + '.wav';
+    const r = await saveFile(name, b);
+    setMsg(r === 'saved' ? `「${name}」を保存しました` : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません');
+  };
   const copyXml = async () => {
     const ex = await import('./core/export');
     try {
@@ -778,7 +804,7 @@ export default function App() {
         ref={fileRef}
         type="file"
         hidden
-        accept="audio/*,.mp3,.m4a,.wav,.aac,.mid,.midi,.json"
+        accept="audio/*,video/*,.mp3,.m4a,.wav,.aac,.mov,.mp4,.m4v,.mid,.midi,.json"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) void onFile(f);
@@ -938,7 +964,7 @@ export default function App() {
               </h2>
               <button onClick={() => fileRef.current?.click()}>ファイルを選ぶ</button>
             </div>
-            <p className="muted small">{project.audioName ? `♪ ${project.audioName}（${fmt(duration)}）` : 'MP3・M4A・WAV（音源）、MIDI（Colabで作ったもの）、保存した .json が読み込めます'}</p>
+            <p className="muted small">{project.audioName ? `♪ ${project.audioName}（${fmt(duration)}）` : 'MP3・M4A・WAV（音源）、MOV・MP4（動画→音だけ取り出します）、MIDI（Colabで作ったもの）、保存した .json が読み込めます'}</p>
             {audioUrl && (
               <>
                 <div className="seekwrap">
@@ -1144,6 +1170,9 @@ export default function App() {
                 MusicXML
               </button>
               <button onClick={() => void doExport('json')}>作業ファイル（.json）</button>
+              <button onClick={() => void saveAudioOnly()} disabled={!audioBlobRef.current}>
+                音声だけを保存
+              </button>
               <button className="ghost" onClick={() => void copyXml()} disabled={!project.notes.length}>
                 MusicXMLをコピー
               </button>
