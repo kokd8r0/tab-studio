@@ -8,7 +8,7 @@ import { Tuner } from './ui/Tuner';
 import { decodeMono, mixToWav, applyPreset, effectiveGain, asAudioBufferLike, MIX_RATE, type StemTrack, type MixPreset } from './ui/mixer';
 import { chordTimeline, estimateTempoAndOffset } from './core/music';
 import { saveProject, listProjects, deleteProject, saveAudio, loadAudio } from './ui/storage';
-import { saveFile, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
+import { saveFile, saveMessage, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
@@ -711,11 +711,11 @@ export default function App() {
     try {
       setBusy({ ratio: 0.5, label: '書き出し中…' });
       const ex = await import('./core/export');
-      let r: string;
+      let r: import('./ui/platform').SaveResult;
       if (kind === 'pdf') r = await saveFile(fileBase + '.pdf', await ex.toPdf(project));
       else if (kind === 'xml') r = await saveFile(fileBase + '.musicxml', new Blob([ex.toMusicXML(project)], { type: 'application/vnd.recordare.musicxml+xml' }));
       else r = await saveFile(fileBase + '.tabstudio.json', new Blob([ex.serializeProject(project)], { type: 'application/json' }));
-      setMsg(r === 'saved' ? '保存しました' : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません。下の「コピー」を使ってください');
+      setMsg(r.status === 'unavailable' ? 'この画面では保存できません。下の「コピー」を使ってください' : saveMessage(r));
     } catch (e) {
       setMsg('書き出せませんでした：' + (e instanceof Error ? e.message : String(e)));
     } finally {
@@ -728,13 +728,24 @@ export default function App() {
     if (!b) return;
     const name = project.audioName || fileBase + '.wav';
     const r = await saveFile(name, b);
-    setMsg(r === 'saved' ? `「${name}」を保存しました` : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません');
+    setMsg(saveMessage(r));
+  };
+  const saveAllStems = async () => {
+    if (!stems?.length) return;
+    const files = stems.map((t) => ({ name: `${fileBase}_${t.label}.wav`, data: t.original && t.original.size ? t.original : mixToWav([{ ...t, gain: 1, mute: false, solo: false }]) }));
+    setBusy({ ratio: 0.5, label: 'ZIPにまとめています…' });
+    try {
+      const r = await saveFile(files[0].name, files[0].data, files.slice(1), `${fileBase}_パート.zip`);
+      setMsg(saveMessage({ ...r, status: r.status === 'zipped' ? 'saved' : r.status }));
+    } finally {
+      setBusy(null);
+    }
   };
   const saveStem = async (t: StemTrack) => {
     const name = `${fileBase}_${t.label}.wav`;
     const blob = t.original && t.original.size ? t.original : mixToWav([{ ...t, gain: 1, mute: false, solo: false }]);
     const r = await saveFile(name, blob);
-    setMsg(r === 'saved' ? `「${name}」を保存しました` : r === 'declined' ? '保存がキャンセルされました' : 'この画面では保存できません');
+    setMsg(saveMessage(r));
   };
   const copyXml = async () => {
     const ex = await import('./core/export');
@@ -1254,7 +1265,7 @@ export default function App() {
                   try {
                     const txt = await (await fetch('./colab-notebook.json')).text();
                     const r = await saveFile('TAB_Studio_パート分け.ipynb', new Blob([txt], { type: 'application/x-ipynb+json' }));
-                    setMsg(r === 'saved' ? 'ノートブックを保存しました' : '保存できませんでした');
+                    setMsg(r.status === 'zipped' ? `「${r.filename}」を保存しました。ファイルアプリでZIPをタップして出てきた .ipynb を、Colabでアップロードしてください` : saveMessage(r));
                   } catch {
                     setMsg('保存できませんでした');
                   }
@@ -1389,6 +1400,9 @@ export default function App() {
               <div className="stemsave">
                 <span className="lbl">パートごとに保存</span>
                 <div className="row wrap">
+                  <button className="small" onClick={() => void saveAllStems()}>
+                    全部まとめて（ZIP）
+                  </button>
                   {stems.map((t) => (
                     <button key={t.name} className="small" onClick={() => void saveStem(t)}>
                       {t.label}

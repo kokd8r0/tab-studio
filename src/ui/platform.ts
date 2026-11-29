@@ -20,27 +20,61 @@ export function inArtifact(): boolean {
   return !!(window as unknown as { claude?: ClaudeRuntime }).claude;
 }
 
-export async function saveFile(filename: string, data: Blob | string): Promise<'saved' | 'unavailable' | 'declined'> {
+/** claude.ai の中でそのまま保存できるファイルの種類（ほかは ZIP に包む） */
+const ALLOWED = new Set(['gif', 'png', 'jpg', 'jpeg', 'webp', 'mp4', 'webm', 'mov', 'txt', 'json', 'md', 'docx', 'pptx', 'epub', 'csv', 'ttf', 'html', 'svg', 'pdf', 'xlsx', 'zip', 'fig']);
+
+export type SaveResult = { status: 'saved' | 'zipped' | 'declined' | 'unavailable' | 'error'; filename: string; message?: string };
+
+/**
+ * ファイルを保存する。claude.ai の中では「保存できる種類」が決まっているので、
+ * WAV・MIDI・MusicXML などは同じ名前の ZIP に包んで保存する（iPhone のファイルアプリで ZIP をタップすると中身が出る）。
+ * extra を渡すと、いっしょに ZIP に入れる（パートをまとめて保存するときなど）。
+ */
+export async function saveFile(filename: string, data: Blob | string, extra: { name: string; data: Blob | string }[] = [], zipName?: string): Promise<SaveResult> {
   const d = await getDownloads();
+  const ext = (filename.split('.').pop() || '').toLowerCase();
+  let name = filename;
+  let payload: Blob | string = data;
+  let zipped = false;
+  if (extra.length || ((d || inArtifact()) && !ALLOWED.has(ext))) {
+    const { makeStoredZip } = await import('../core/stems/zipWrite');
+    payload = await makeStoredZip([{ name: filename, data }, ...extra]);
+    name = zipName ?? filename.replace(/\.[^.]+$/, '') + '.zip';
+    zipped = true;
+  }
   if (d) {
     try {
-      await d.save({ filename, data });
-      return 'saved';
-    } catch {
-      return 'declined';
+      await d.save({ filename: name, data: payload });
+      return { status: zipped ? 'zipped' : 'saved', filename: name };
+    } catch (e) {
+      const code = (e as { code?: string })?.code ?? '';
+      if (code === 'declined') return { status: 'declined', filename: name };
+      if (code === 'rate_limited') return { status: 'error', filename: name, message: '保存の確認がまだ開いています。少し待ってからもう一度押してください' };
+      if (code === 'too_large') return { status: 'error', filename: name, message: 'ファイルが大きすぎて保存できませんでした' };
+      if (code === 'host_unavailable') return { status: 'error', filename: name, message: 'このアプリの中では保存できません。ブラウザかパソコンで開いて保存してください' };
+      return { status: 'error', filename: name, message: `保存できませんでした（${code || (e instanceof Error ? e.message : '不明なエラー')}）` };
     }
   }
-  if (inArtifact()) return 'unavailable';
-  const blob = typeof data === 'string' ? new Blob([data], { type: 'text/plain' }) : data;
+  if (inArtifact()) return { status: 'unavailable', filename: name };
+  const blob = typeof payload === 'string' ? new Blob([payload], { type: 'text/plain' }) : payload;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return 'saved';
+  return { status: zipped ? 'zipped' : 'saved', filename: name };
+}
+
+/** 保存の結果を、画面に出す文にする */
+export function saveMessage(r: SaveResult): string {
+  if (r.status === 'saved') return `「${r.filename}」を保存しました`;
+  if (r.status === 'zipped') return `「${r.filename}」を保存しました（この中では音声やMIDIをそのまま保存できないので、ZIPに入れています。ファイルアプリでタップすると中身が出ます）`;
+  if (r.status === 'declined') return '保存がキャンセルされました';
+  if (r.status === 'unavailable') return 'この画面では保存できません';
+  return r.message ?? '保存できませんでした';
 }
 
 // ---- TAB譜を鳴らすシンセ（弦をはじいたような音を簡易的に作る） ----
