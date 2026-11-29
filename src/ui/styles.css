@@ -226,3 +226,9 @@ button.ok{background:var(--blue);border-color:var(--blue);color:#fff}
 .partsel{margin-top:8px}
 .stemsave{margin-top:10px}
 .instseg{width:100%}.instseg button{flex:1;min-height:44px}
+/* 単音モード */
+.monorow{margin-top:10px;padding:10px 12px;border:1px solid var(--line, #e3e6ee);border-radius:12px;background:var(--bg)}
+.monorow label.toggle{display:flex;align-items:center;gap:10px;font-size:15px;cursor:pointer}
+.monorow label.toggle input{width:22px;height:22px;accent-color:var(--blue);flex:none}
+.monorow p{margin:6px 0 0}
+.linkbtn{background:none;border:none;padding:0 0 0 6px;color:var(--blue);text-decoration:underline;font-size:inherit;min-height:0;width:auto}

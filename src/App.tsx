@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NoteEvent, Project, TabNote } from './core/types';
 import { STANDARD_TUNING, GUITAR_TUNINGS, BASS_TUNINGS, maxFretFor, instrumentOf, defaultTuningFor, type Instrument } from './core/types';
 import { assignTab, reassignOne, pitchName } from './core/tab';
+import { enforceMonophonic } from './core/audio/mono';
 import { TabView, tabHeight } from './ui/TabView';
 import { Fretboard } from './ui/Fretboard';
 import { Tuner } from './ui/Tuner';
@@ -82,6 +83,8 @@ export default function App() {
   const [library, setLibrary] = useState<Project[]>([]);
   const [sens, setSens] = useState(0.5);
   const [minMs, setMinMs] = useState(60);
+  // 単音モード：null ＝ 自動（ベースのときだけオン）
+  const [monoPref, setMonoPref] = useState<boolean | null>(null);
   const [speed, setSpeed] = useState(1);
   const [midiChoice, setMidiChoice] = useState<null | { bpm: number; timeSig: [number, number]; tracks: { name: string; notes: NoteEvent[]; isDrum: boolean }[] }>(null);
   const [dark, setDark] = useState<boolean>(() => {
@@ -484,7 +487,7 @@ export default function App() {
   };
 
   const applyMidi = (bpm: number, timeSig: [number, number], notes: NoteEvent[], fname: string) => {
-    const tab = assignTab(notes, { tuning: project.tuning, capo: project.capo });
+    const tab = assignTab(mono ? toMono(notes) : notes, { tuning: project.tuning, capo: project.capo });
     setProject((p) => ({ ...p, bpm: Math.round(bpm) || p.bpm, timeSig, offset: 0, notes: tab, updatedAt: Date.now(), title: p.notes.length || p.audioName ? p.title : fname.replace(/\.[^.]+$/, '') }));
     setPast((h) => [...h, project.notes]);
     setMidiChoice(null);
@@ -496,11 +499,15 @@ export default function App() {
   // samples：AIに渡した音そのもの。音の出だしを波形から細かく読み直す（約0.003秒単位）のに使う
   // 1回ぶん（範囲）か、曲全体を区切ったもの（chunks）のどちらか
   type RawCache =
-    | { kind: 'single'; raw: import('./core/audio').RawOutput; samples: Float32Array; range: { start: number; end: number }; sens: number; minMs: number }
-    | { kind: 'whole'; chunks: import('./core/audio').WholeResult['chunks']; range: { start: number; end: number }; sens: number; minMs: number };
+    | { kind: 'single'; raw: import('./core/audio').RawOutput; samples: Float32Array; range: { start: number; end: number }; sens: number; minMs: number; mono: boolean }
+    | { kind: 'whole'; chunks: import('./core/audio').WholeResult['chunks']; range: { start: number; end: number }; sens: number; minMs: number; mono: boolean };
   const rawRef = useRef<RawCache | null>(null);
   // ベースのパートは、ギターより低い音も拾う
   const noteOpts = () => ({ onsetThreshold: sens, frameThreshold: Math.max(0.15, sens - 0.2), minNoteMs: minMs, guitarRangeOnly: analyzePart !== 'bass' && project.instrument !== 'bass' });
+  // 単音モード（同時に鳴る音を1つだけにする）。自動のときは、ベースを譜面にするときだけオン
+  const monoAuto = stems && analyzePart !== 'mix' ? analyzePart === 'bass' : instrumentOf(project) === 'bass';
+  const mono = monoPref ?? monoAuto;
+  const toMono = <T extends NoteEvent>(notes: T[]) => enforceMonophonic(notes, { isFixed: (n) => !!(n as Partial<TabNote>).locked });
   /** AIの生の結果 → 音符（ゴースト除去つき）→ 自信の度合いを付ける */
   const notesWithConfidence = async (raw: import('./core/audio').RawOutput, samples: Float32Array, offset: number): Promise<NoteEvent[]> => {
     const audio = await import('./core/audio');
@@ -512,7 +519,8 @@ export default function App() {
   const replaceInRange = (notes: NoteEvent[], range: { start: number; end: number }, tuning = project.tuning) => {
     const keep = project.notes.filter((n) => n.locked || n.start < range.start || n.start >= range.end);
     const locked = keep.filter((n) => n.locked && n.start >= range.start && n.start < range.end);
-    const fresh = assignTab([...notes, ...locked], { tuning, capo: project.capo, locked });
+    const merged: NoteEvent[] = [...notes, ...locked];
+    const fresh = assignTab(mono ? toMono(merged) : merged, { tuning, capo: project.capo, locked });
     const outside = keep.filter((n) => !(n.start >= range.start && n.start < range.end));
     commitNotes([...outside, ...fresh]);
     return fresh;
@@ -527,7 +535,7 @@ export default function App() {
       notes = audio.notesFromChunks(c.chunks, noteOpts());
     } else notes = await notesWithConfidence(c.raw, c.samples, c.range.start);
     const fresh = replaceInRange(notes, c.range);
-    rawRef.current = { ...c, sens, minMs };
+    rawRef.current = { ...c, sens, minMs, mono };
     const doubtful = fresh.filter((n) => isDoubtful(n)).length;
     setMsg(`今の設定で作り直しました：${fresh.length} 音${doubtful ? `（要確認 ${doubtful} 音）` : ''}`);
   };
@@ -566,7 +574,7 @@ export default function App() {
       // 長いときは自動で区切って、最後までまとめて解析する
       if (range.end - range.start > MAX_ANALYZE_SEC) {
         const res = await audio.analyzeWhole(buf, noteOpts(), (r, label) => setBusy({ ratio: 0.02 + r * 0.95, label: label || '全体を解析中…' }), ac.signal, range);
-        rawRef.current = { kind: 'whole', chunks: res.chunks, range, sens, minMs };
+        rawRef.current = { kind: 'whole', chunks: res.chunks, range, sens, minMs, mono };
         setBusy({ ratio: 0.98, label: '弦とフレットを決めています…' });
         const fresh = replaceInRange(res.notes, range, tuningForPart());
         setProject((p) => ({ ...p, range: whole || !hadRange ? undefined : range }));
@@ -580,7 +588,7 @@ export default function App() {
       setBusy({ ratio: 0.06, label: 'AIを準備中…（初回は少し時間がかかります）' });
       // AIの生の結果（確率の表）はとっておく。スライダーを動かしたときは、これから作り直すだけで済む
       const raw = await audio.analyzeRaw(samples, {}, (r, label) => setBusy({ ratio: 0.06 + r * 0.9, label: label || 'AIが音を聴いています…' }), ac.signal);
-      rawRef.current = { kind: 'single', raw, samples, range, sens, minMs };
+      rawRef.current = { kind: 'single', raw, samples, range, sens, minMs, mono };
       setBusy({ ratio: 0.97, label: '弦とフレットを決めています…' });
       const notes = await notesWithConfidence(raw, samples, range.start);
       // 範囲外の音と、手で直した音は残す
@@ -596,6 +604,15 @@ export default function App() {
       setBusy(null);
       abortRef.current = null;
     }
+  };
+
+  /** 解析し直さずに、今のTAB譜を単音にする（手で直した音はそのまま） */
+  const applyMonoToCurrent = () => {
+    const locked = project.notes.filter((n) => n.locked);
+    const before = project.notes.length;
+    const out = assignTab(toMono(project.notes), { tuning: project.tuning, capo: project.capo, locked });
+    commitNotes(out);
+    setMsg(`単音にしました：${before} 音 → ${out.length} 音`);
   };
 
   const reassignAll = () => {
@@ -1230,7 +1247,28 @@ export default function App() {
                 </span>
               </label>
             </div>
-            {rawRef.current && (rawRef.current.sens !== sens || rawRef.current.minMs !== minMs) && !busy && (
+            <div className="monorow">
+              <label className="toggle">
+                <input type="checkbox" checked={mono} onChange={(e) => setMonoPref(e.target.checked)} />
+                <span>
+                  <b>単音モード</b>（同時に鳴る音を1つだけにする）
+                </span>
+              </label>
+              <p className="muted small">
+                {monoPref === null ? (monoAuto ? 'ベースなので自動でオンにしています。' : '和音を弾かないパート（ベース・メロディ）向け。ベースのときは自動でオンになります。') : 'ベースのときは自動でオン、それ以外はオフが目安です。'}
+                {monoPref !== null && (
+                  <button className="linkbtn" onClick={() => setMonoPref(null)}>
+                    自動にもどす
+                  </button>
+                )}
+              </p>
+              {mono && !rawRef.current && project.notes.length > 0 && !busy && (
+                <button className="rebuild" onClick={() => applyMonoToCurrent()}>
+                  今のTAB譜を単音にする
+                </button>
+              )}
+            </div>
+            {rawRef.current && (rawRef.current.sens !== sens || rawRef.current.minMs !== minMs || rawRef.current.mono !== mono) && !busy && (
               <button className="rebuild" onClick={() => void rebuild()}>
                 この設定でTAB譜を作り直す（すぐ終わります）
               </button>

@@ -63,3 +63,7 @@ export type { ImportedMidi, ImportedMidiTrack } from './midi';
 
 export { isVideoFile, encodeWav, extractAudioFromVideo, VIDEO_WARN_MB } from './video';
 export type { ExtractedAudio } from './video';
+
+// 単音モード（同時に鳴る音を1つだけにする。ベースやメロディ向け）
+export { enforceMonophonic } from './mono';
+export type { MonoOptions } from './mono';
