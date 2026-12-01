@@ -19,6 +19,8 @@ export interface ImportedScore {
   bpm: number;
   timeSig: [number, number];
   tracks: ImportedTrack[];
+  /** 小節の数（わかるとき） */
+  bars?: number;
   /** 読めなかった所などの注意（画面に出す） */
   warnings: string[];
 }

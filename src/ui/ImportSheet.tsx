@@ -1,9 +1,19 @@
 // 「TAB譜を読み込む」画面：テキスト貼り付け・ファイル（Guitar Pro / MusicXML / テキスト / MIDI）・写真/PDF
 import { useEffect, useRef, useState } from 'react';
 import type { ImportedScore } from '../core/import/types';
+import type { OcrJob } from './tabOcr';
 import type { Instrument } from '../core/types';
 
-type Mode = 'menu' | 'text';
+type Mode = 'menu' | 'text' | 'photo';
+
+interface OcrState {
+  job: OcrJob;
+  name: string;
+  phase: 'ready' | 'running' | 'paused';
+  done: number;
+  total: number;
+  error?: string | null;
+}
 
 export interface ImportSheetProps {
   onClose: () => void;
@@ -20,7 +30,8 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
   const [bpm, setBpm] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
-  const [photo, setPhoto] = useState<{ ok: boolean; max: number } | null>(null);
+  const [photo, setPhoto] = useState<{ ok: boolean } | null>(null);
+  const [ocr, setOcr] = useState<OcrState | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const photoRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -29,8 +40,8 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
     let alive = true;
     void import('./tabOcr')
       .then((m) => m.photoImportAvailable())
-      .then((r) => alive && setPhoto({ ok: r.ok, max: r.maxImages }))
-      .catch(() => alive && setPhoto({ ok: false, max: 0 }));
+      .then((r) => alive && setPhoto({ ok: r.ok }))
+      .catch(() => alive && setPhoto({ ok: false }));
     return () => {
       alive = false;
       abortRef.current?.abort();
@@ -68,34 +79,58 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
     }
   };
 
+  // ---- 写真・PDF：①画像を作る → ②確認 → ③読む（止めても、読めなかった所だけ読み直せる） ----
   const onPhotos = async (files: File[]) => {
     setErr('');
-    const ac = new AbortController();
-    abortRef.current = ac;
     try {
       setBusy('準備しています…');
-      const { importTabFromImages } = await import('./tabOcr');
-      const r = await importTabFromImages(files, { signal: ac.signal, onProgress: (m) => setBusy(m) });
-      if (!r.score.tracks.length || !r.score.tracks[0].notes.length) {
-        setErr('TAB譜を読み取れませんでした。TABの部分が大きく写った写真で試してください');
-        return;
-      }
-      r.score.warnings.unshift('写真から読み取ったTAB譜です。ちがう所は直してください');
-      onScore(r.score, files[0]?.name ?? '写真');
+      const { prepareOcr } = await import('./tabOcr');
+      const job = await prepareOcr(files, (m) => setBusy(m));
+      setOcr({ job, name: files[0]?.name ?? '写真', phase: 'ready', done: 0, total: job.images.length });
+      setMode('photo');
     } catch (e) {
-      if (!ac.signal.aborted) setErr(e instanceof Error ? e.message : String(e));
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
-      abortRef.current = null;
     }
   };
+  const readOcr = async (st: OcrState, indices: number[]) => {
+    const ac = new AbortController();
+    abortRef.current = ac;
+    setErr('');
+    setOcr({ ...st, phase: 'running', done: 0, total: indices.length, error: null });
+    const { runOcr } = await import('./tabOcr');
+    const error = await runOcr(st.job, indices, { signal: ac.signal, onProgress: (done, total) => setOcr((o) => (o ? { ...o, done, total } : o)) });
+    abortRef.current = null;
+    if (!error && !st.job.failed.length) return applyOcr(st);
+    setOcr({ ...st, phase: 'paused', done: 0, total: 0, error });
+  };
+  const applyOcr = async (st: OcrState) => {
+    const { finishOcr } = await import('./tabOcr');
+    const score = finishOcr(st.job);
+    if (!score.tracks.length || !score.tracks[0].notes.length) {
+      setErr('TAB譜を読み取れませんでした。TABの部分が大きく写った写真で試してください');
+      return;
+    }
+    score.warnings.unshift('写真から読み取ったTAB譜です。ちがう所は直してください');
+    onScore(score, st.name);
+  };
+  const okCount = ocr ? ocr.job.answers.filter(Boolean).length : 0;
 
   return (
     <div className="modal" role="dialog" aria-label="TAB譜を読み込む">
       <div className="sheet tall">
         <div className="sheethead">
-          <h2>{mode === 'text' ? 'テキストのTAB譜' : 'TAB譜を読み込む'}</h2>
-          <button className="iconbtn" onClick={mode === 'text' ? () => setMode('menu') : onClose} aria-label={mode === 'text' ? 'もどる' : '閉じる'}>
+          <h2>{mode === 'text' ? 'テキストのTAB譜' : mode === 'photo' ? '写真・PDFから読み取る' : 'TAB譜を読み込む'}</h2>
+          <button
+            className="iconbtn"
+            onClick={() => {
+              abortRef.current?.abort();
+              if (mode === 'text') setMode('menu');
+              else onClose();
+            }}
+            aria-label={mode === 'text' ? 'もどる' : '閉じる'}
+          >
             {mode === 'text' ? '‹' : '✕'}
           </button>
         </div>
@@ -169,6 +204,56 @@ export function ImportSheet({ onClose, onScore, onMidi }: ImportSheetProps) {
             <button className="primary wide" disabled={!text.trim()} onClick={() => void readText(text, 'テキストTAB')}>
               読み込む
             </button>
+          </div>
+        )}
+
+        {mode === 'photo' && ocr && (
+          <div className="ocrbox">
+            <p>
+              <b>{ocr.job.pagesRead}ページ</b>を <b>{ocr.job.images.length}枚</b>の画像にまとめました。
+            </p>
+            {ocr.job.warnings.map((w) => (
+              <p key={w} className="muted small">
+                {w}
+              </p>
+            ))}
+            {ocr.phase === 'ready' && (
+              <>
+                <p className="muted small">
+                  Claude が1枚ずつ読みます（1枚30秒〜1分、2枚ずつ同時に。全部でおよそ {Math.max(1, Math.round((ocr.job.images.length * 45) / 2 / 60))} 分）。見ている人の Claude の利用分を使います。途中で止めても、そこまでの分は使えます。
+                </p>
+                <button className="primary wide" onClick={() => void readOcr(ocr, ocr.job.images.map((_, k) => k))}>
+                  読み取りを始める
+                </button>
+              </>
+            )}
+            {ocr.phase === 'running' && (
+              <div className="progress" role="status">
+                <div className="bar" style={{ width: `${Math.round((ocr.done / Math.max(1, ocr.total)) * 100)}%` }} />
+                <span>
+                  Claude が読んでいます（{ocr.done}/{ocr.total}枚）…
+                </span>
+                <button className="ghost small" onClick={() => abortRef.current?.abort()}>
+                  止める
+                </button>
+              </div>
+            )}
+            {ocr.phase === 'paused' && (
+              <>
+                <p>
+                  {ocr.job.images.length}枚中 <b>{okCount}枚</b>読めました。{ocr.job.cancelled ? '途中で止めました。' : ''}
+                </p>
+                {ocr.error && <p className="errmsg">{ocr.error}</p>}
+                {ocr.job.failed.length > 0 && (
+                  <button className="primary wide" onClick={() => void readOcr(ocr, ocr.job.failed)}>
+                    {ocr.job.cancelled ? `続きを読む（残り${ocr.job.failed.length}枚）` : `読めなかった${ocr.job.failed.length}枚を読み直す`}
+                  </button>
+                )}
+                <button className="sub wide" disabled={!okCount} onClick={() => void applyOcr(ocr)}>
+                  ここまでの分で使う
+                </button>
+              </>
+            )}
           </div>
         )}
 

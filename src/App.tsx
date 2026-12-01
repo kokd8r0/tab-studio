@@ -99,6 +99,8 @@ export default function App() {
   const [practiceMore, setPracticeMore] = useState(false);
   const [showTuner, setShowTuner] = useState(false);
   const [importChoice, setImportChoice] = useState<null | { score: ImportedScore; name: string }>(null);
+  /** 読み込んだときの報告（読めなかった所など）。閉じるまで出しておく */
+  const [importNote, setImportNote] = useState<null | { head: string; lines: string[] }>(null);
   const engineRef = useRef<{ stop: () => void } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(120);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -554,7 +556,9 @@ export default function App() {
     setSelectedId(null);
     setImportChoice(null);
     setShowImport(false);
-    setMsg(`${t.notes.length} 音を読み込みました${keepAudio ? '（今の音源といっしょに使います）' : ''}${score.warnings.length ? `。${score.warnings.join('／')}` : ''}`);
+    const head = `${score.bars ? `${score.bars}小節・` : ''}${t.notes.length}音を読み込みました${keepAudio ? '（今の音源といっしょに使います）' : ''}`;
+    setMsg(head);
+    setImportNote(score.warnings.length ? { head, lines: score.warnings } : null);
     goEdit();
   };
   const onImported = (score: ImportedScore, name: string) => {
@@ -1044,6 +1048,22 @@ export default function App() {
     />
   );
 
+  const importBox = importNote && (
+    <section className="card importnote" role="status">
+      <div className="row between">
+        <b>{importNote.head}</b>
+        <button className="iconbtn" onClick={() => setImportNote(null)} aria-label="閉じる">
+          ✕
+        </button>
+      </div>
+      <ul>
+        {importNote.lines.map((l) => (
+          <li key={l}>{l}</li>
+        ))}
+      </ul>
+    </section>
+  );
+
   const emptyTab = (
     <div className="empty">
       <div className="emptyicon" aria-hidden>
@@ -1504,6 +1524,7 @@ export default function App() {
                   </button>
                 </div>
               )}
+              {importNote && importBox}
               {tabView('edit')}
               {!project.notes.length ? (
                 emptyTab
@@ -1524,6 +1545,7 @@ export default function App() {
       {/* ================= 練習 ================= */}
       {tab === 'play' && (
         <main className="pane">
+          {importNote && importBox}
           {tabView('play')}
           {!project.notes.length ? (
             emptyTab

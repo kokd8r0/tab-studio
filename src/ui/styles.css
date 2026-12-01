@@ -408,3 +408,9 @@ input.wide[type=range],.slider input{width:100%;accent-color:var(--pick);height:
 /* お知らせは上に出す（下の再生バー・編集パネル・解析ボタンと重ならないように） */
 .toast,.app:not(.withdock) .toast,.app.withaction .toast{top:calc(64px + env(safe-area-inset-top));bottom:auto;animation:toastin .2s ease-out}
 @keyframes toastin{from{opacity:0;transform:translate(-50%,-8px)}to{opacity:1;transform:translate(-50%,0)}}
+/* 読み込みの報告・写真の読み取り */
+.importnote{border-color:#f0c4b0;background:var(--soft);padding:10px 12px 10px 14px}
+.importnote ul{margin:4px 0 0;padding-left:1.1em;font-size:13.5px;line-height:1.6}
+.importnote .iconbtn{width:32px;height:32px;min-height:32px;font-size:14px;background:transparent}
+.ocrbox{display:flex;flex-direction:column;gap:10px;background:var(--card);border-radius:18px;padding:16px}
+.ocrbox p{margin:0;line-height:1.6}

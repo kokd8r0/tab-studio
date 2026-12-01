@@ -121,3 +121,15 @@ describe('実際の楽譜画像を読んだ答え（alphaTabで描いた6小節�
     expect(r.tracks[0].notes[0].duration).toBe(4);
   });
 });
+
+describe('印刷された小節番号', () => {
+  const bar = (n: number, f: number) => ({ n, events: [{ d: 1, notes: [{ s: 1, f }] }] });
+  it('抜けた小節は空け、2回読んだ小節は1回にする', () => {
+    const r = notationToScore([{ bpm: 60, timeSig: [4, 4], bars: [bar(1, 1), bar(2, 2)] }, { bars: [bar(2, 2), bar(4, 4)] }]);
+    const ns = r.tracks[0].notes;
+    expect(ns.map((n) => [n.fret, n.start])).toEqual([[1, 0], [2, 4], [4, 12]]);
+    expect(r.bars).toBe(4);
+    expect(r.warnings.join()).toMatch(/1 小節あります/);
+    expect(r.warnings.join()).toMatch(/2回/);
+  });
+});

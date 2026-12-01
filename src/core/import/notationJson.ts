@@ -37,6 +37,8 @@ export interface NjEvent {
   notes?: NjNote[];
 }
 export interface NjBar {
+  /** 楽譜に印刷されている小節番号（あれば）。読み飛ばし・重複があっても正しい位置に置くために使う */
+  n?: number | null;
   timeSig?: [number, number];
   events: NjEvent[];
 }
@@ -102,8 +104,24 @@ export function notationToScore(pages: NjPage[], opts: NotationOptions = {}): Im
   let barStartQ = 0;
   let badBars = 0;
   let barNo = 0;
+  let skipped = 0;
+  let filled = 0;
   for (const page of pages) {
     for (const bar of page?.bars ?? []) {
+      // 印刷された小節番号があれば、それに合わせる（同じ小節を2回読んだら飛ばす・抜けた小節は空ける）
+      const printed = Number.isInteger(+(bar?.n ?? NaN)) && +bar.n! > 0 ? +bar.n! : null;
+      if (printed !== null && barNo > 0) {
+        if (printed <= barNo) {
+          skipped++;
+          continue;
+        }
+        const gap = Math.min(printed - barNo - 1, 64);
+        if (gap > 0) {
+          barStartQ += gap * ((ts[0] * 4) / ts[1]);
+          barNo += gap;
+          filled += gap;
+        }
+      }
       barNo++;
       if (okTs(bar.timeSig)) ts = [+bar.timeSig[0], +bar.timeSig[1]];
       const barLenQ = (ts[0] * 4) / ts[1];
@@ -155,8 +173,11 @@ export function notationToScore(pages: NjPage[], opts: NotationOptions = {}): Im
     }
   }
   if (badBars) warnings.push(`${badBars} 小節は音符の長さの合計が拍子と合いませんでした（赤い枠の音）`);
+  if (filled) warnings.push(`読み取れなかった小節が ${filled} 小節あります（空けてあります）`);
+  if (skipped) warnings.push(`同じ小節を2回読んだ所は1回にしました（${skipped} 小節）`);
   if (!notes.length) warnings.push('音が見つかりませんでした');
   return {
+    bars: barNo,
     bpm,
     timeSig: startTs,
     tracks: [{ name: instrument === 'bass' ? 'ベース' : 'ギター', instrument, tuning, capo, notes }],
