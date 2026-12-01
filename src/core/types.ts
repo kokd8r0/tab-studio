@@ -1,3 +1,4 @@
+import type { ChordChartSpan } from './music/chordRec';
 // TAB Studio 共通の型。すべてのモジュールはこのファイルの型でデータをやりとりする。
 // （企画書＝仕様書。ここを勝手に変えない。変える必要があればまとめ役に相談する）
 
@@ -124,6 +125,10 @@ export interface Project {
   audioName?: string;
   /** 解析した範囲（秒） */
   range?: { start: number; end: number };
+  /** 音源から作ったコード譜（コード進行） */
+  chords?: ChordChartSpan[];
+  /** コード譜を作ったときの曲の調（表示用。"Bbm" など） */
+  chordKey?: string;
 }
 
 /** 音符検出のパラメータ */

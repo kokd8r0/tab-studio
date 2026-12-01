@@ -414,3 +414,49 @@ input.wide[type=range],.slider input{width:100%;accent-color:var(--pick);height:
 .importnote .iconbtn{width:32px;height:32px;min-height:32px;font-size:14px;background:transparent}
 .ocrbox{display:flex;flex-direction:column;gap:10px;background:var(--card);border-radius:18px;padding:16px}
 .ocrbox p{margin:0;line-height:1.6}
+/* コード譜 */
+.viewseg{display:flex;margin:0 0 10px}
+.viewseg button{flex:1}
+.nowchord{display:flex;align-items:flex-end;justify-content:space-around;gap:8px;padding:12px}
+.nowmain,.nownext{display:flex;flex-direction:column;align-items:center;gap:2px}
+.nownext{opacity:.7}
+.chorddiag{display:block}
+.chorddiag .cdname{font:800 18px Figtree,"Zen Kaku Gothic New",sans-serif;fill:var(--ink)}
+.nownext .chorddiag .cdname{font-size:13px}
+.chorddiag .cdmuted{font-size:13px;fill:var(--sub)}
+.chorddiag .cdpos{font:700 12px Figtree,sans-serif;fill:var(--sub)}
+.chorddiag .cdnut{fill:var(--ink)}
+.chorddiag .cdfret{stroke:var(--line);stroke-width:1.5}
+.chorddiag .cdstr{stroke:var(--sub);stroke-width:1.3}
+.chorddiag .cddot{fill:var(--ink)}
+.chorddiag .cddot.root{fill:var(--pick)}
+.chorddiag .cdopen{fill:none;stroke:var(--ink);stroke-width:1.5}
+.chorddiag .cdmark{font-size:13px;fill:var(--sub)}
+.chordmeta{margin:2px 4px 8px;gap:8px;flex-wrap:wrap}
+.cgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:0;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;box-shadow:var(--shadow);margin-bottom:12px}
+.cbar{position:relative;min-height:58px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:16px 4px 6px;cursor:pointer}
+.cbar:nth-child(4n){border-right:0}
+.cbar.now{background:var(--soft);box-shadow:inset 0 0 0 2px var(--pick)}
+.cbarno{position:absolute;top:3px;left:6px;font:700 10px Figtree,sans-serif;color:var(--sub)}
+.cbarbody{position:relative;height:30px}
+.cname{position:absolute;top:0;left:0;min-height:30px;height:30px;padding:0 4px;border:0;background:transparent;border-radius:8px;font:800 16px Figtree,"Zen Kaku Gothic New",sans-serif;color:var(--ink);white-space:nowrap;width:auto}
+.cbarbody .cname:only-child{left:50%!important;transform:translateX(-50%)}
+.cname.low{color:#d92d20;outline:1.5px dashed #e5484d;outline-offset:-2px}
+.cname.carried{color:var(--sub);font-weight:600}
+.quick.two{grid-template-columns:repeat(2,1fr)}
+.rootgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:6px 0 10px}
+.rootgrid button{min-height:42px;padding:0;background:var(--btn2);border:0;font-weight:800}
+.rootgrid button.on{background:var(--pick);color:#fff}
+@media (max-width:360px){.cname{font-size:14px}}
+/* コード譜のマス：1小節の中は長さに合わせて横に並べる */
+.cbarbody{display:flex;align-items:center;gap:2px;height:30px}
+.cname{position:static!important;transform:none!important;min-width:0;overflow:hidden;text-overflow:clip;padding:0 2px;text-align:left}
+.cbarbody.n1 .cname{text-align:center;font-size:17px}
+.cbarbody.n2 .cname{font-size:14px}
+.cbarbody.n3 .cname{font-size:12px}
+.modal .sheet .primary.wide{margin:8px 0}
+.cname{flex:1 1 auto;letter-spacing:-.02em}
+.cname.low{outline:0;color:#d92d20;text-decoration:underline dotted 2px;text-underline-offset:4px}
+.cbarbody.n2 .cname.long{font-size:12px}
+.cbarbody.n3 .cname.long{font-size:10.5px}
+.cbarbody.n1 .cname.long{font-size:15px}

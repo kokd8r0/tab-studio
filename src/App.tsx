@@ -10,6 +10,8 @@ import { decodeMono, mixToWav, applyPreset, effectiveGain, asAudioBufferLike, MI
 import { chordTimeline, estimateTempoAndOffset } from './core/music';
 import { saveProject, listProjects, deleteProject, saveAudio, loadAudio } from './ui/storage';
 import { ImportSheet } from './ui/ImportSheet';
+import { ChordChart } from './ui/ChordChart';
+import { chordLabel, parseChordName, QUALITIES, type ChordChartSpan } from './core/music/chordRec';
 import { Onboarding, HelpPage, ONBOARD_KEY } from './ui/Help';
 import type { ImportedScore } from './core/import/types';
 import { saveFile, saveMessage, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
@@ -98,6 +100,10 @@ export default function App() {
   const [detailOpen, setDetailOpen] = useState(false);
   const [practiceMore, setPracticeMore] = useState(false);
   const [showTuner, setShowTuner] = useState(false);
+  /** 練習画面で、TAB譜とコード譜のどちらを出すか */
+  const [playView, setPlayView] = useState<'tab' | 'chord'>('tab');
+  /** 直しているコード（コード譜の何番目） */
+  const [chordEdit, setChordEdit] = useState<number | null>(null);
   const [importChoice, setImportChoice] = useState<null | { score: ImportedScore; name: string }>(null);
   /** 読み込んだときの報告（読めなかった所など）。閉じるまで出しておく */
   const [importNote, setImportNote] = useState<null | { head: string; lines: string[] }>(null);
@@ -698,6 +704,84 @@ export default function App() {
     }
   };
 
+  // ---- コード譜（音源からコード進行を当てる） ----
+  const makeChords = async () => {
+    const blob = audioBlobRef.current;
+    if (!blob) {
+      setMsg('先に音源を読み込んでください');
+      return;
+    }
+    try {
+      setBusy({ ratio: 0.05, label: '音源を読み込み中…' });
+      const audio = await import('./core/audio');
+      const rec = await import('./core/music/chordRec');
+      // パートがあれば、歌とドラムを抜いた音で判断する（ベースはベースの音から）
+      let samples: Float32Array;
+      let sr: number;
+      let bassSamples: Float32Array | undefined;
+      const use = stems?.filter((t) => t.name !== 'vocals' && t.name !== 'drums') ?? [];
+      if (stems && use.length) {
+        sr = MIX_RATE;
+        const n = Math.max(...use.map((t) => t.data.length));
+        samples = new Float32Array(n);
+        for (const t of use) for (let i = 0; i < t.data.length; i++) samples[i] += t.data[i];
+        bassSamples = stems.find((t) => t.name === 'bass')?.data;
+      } else {
+        if (!decodedRef.current) decodedRef.current = await audio.decodeFile(blob);
+        samples = await audio.toMono22050(decodedRef.current!);
+        sr = 22050;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      // テンポ：TAB譜があれば今の設定、なければ音源から見当づける
+      let bpm = project.bpm;
+      let offset = project.offset;
+      let tempoNote = '';
+      if (project.notes.length < 8) {
+        setBusy({ ratio: 0.25, label: 'テンポを調べています…' });
+        await new Promise((r) => setTimeout(r, 30));
+        const g = rec.estimateBeatGrid(samples, sr);
+        bpm = g.bpm;
+        offset = g.offset % ((60 / g.bpm) * beatsPerBar);
+        tempoNote = `テンポ ${Math.round(bpm)} にしました。`;
+      }
+      setBusy({ ratio: 0.5, label: '響きを調べています…' });
+      await new Promise((r) => setTimeout(r, 30));
+      const ch = rec.computeChroma(samples, sr, bassSamples);
+      setBusy({ ratio: 0.85, label: 'コードを決めています…' });
+      await new Promise((r) => setTimeout(r, 30));
+      const res = rec.recognizeChords(ch, { bpm, offset, beatsPerBar, adjustDownbeat: !!tempoNote });
+      patch({ chords: res.spans, chordKey: res.keyName, bpm, offset: res.offset });
+      setTab('play');
+      setPlayView('chord');
+      if (!project.notes.length) setListen('audio');
+      const low = res.spans.filter((x) => x.conf < 0.3 && x.name !== 'N.C.').length;
+      setMsg(`コード譜を作りました（キー ${res.keyName}）。${tempoNote}${low ? `自信のないコードが ${low} か所あります（赤い所）` : ''}`);
+    } catch (e) {
+      setMsg('コード譜を作れませんでした：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusy(null);
+    }
+  };
+  /** コード譜の1つを直す（name = null で消す＝前のコードをのばす） */
+  const setChordAt = (i: number, name: string | null) => {
+    const cs = (project.chords ?? []).slice();
+    if (!cs[i]) return;
+    if (name === null) {
+      if (i > 0) cs[i - 1] = { ...cs[i - 1], end: cs[i].end };
+      else if (cs[1]) cs[1] = { ...cs[1], start: cs[0].start };
+      cs.splice(i, 1);
+    } else {
+      cs[i] = { ...cs[i], name, chord: parseChordName(name), conf: 1 };
+      // となりと同じになったらつなげる
+      for (let k = cs.length - 1; k > 0; k--) if (cs[k].name === cs[k - 1].name) {
+        cs[k - 1] = { ...cs[k - 1], end: cs[k].end, conf: Math.min(cs[k - 1].conf, cs[k].conf) };
+        cs.splice(k, 1);
+      }
+    }
+    patch({ chords: cs });
+    setChordEdit(null);
+  };
+
   /** 解析し直さずに、今のTAB譜を単音にする（手で直した音はそのまま） */
   const applyMonoToCurrent = () => {
     const locked = project.notes.filter((n) => n.locked);
@@ -886,6 +970,7 @@ export default function App() {
   // ---- ライブラリ ----
   const openProject = async (p: Project) => {
     setProject(p);
+    setPlayView(!p.notes.length && p.chords?.length ? 'chord' : 'tab');
     setPast([]);
     setFuture([]);
     setSelectedId(null);
@@ -961,7 +1046,10 @@ export default function App() {
   }, [project.notes, selected, time]);
   const [showChords, setShowChords] = useState(true);
   // 0.15秒より短いコード名は、検出のゆれのことが多いので出さない
-  const chordList = useMemo(() => (showChords && project.notes.length ? chordTimeline(project.notes).filter((c) => c.end - c.start >= 0.15) : []), [project.notes, showChords]);
+  const chordList = useMemo(
+    () => (!showChords ? [] : project.chords?.length ? project.chords.filter((c) => c.name !== 'N.C.') : project.notes.length ? chordTimeline(project.notes).filter((c) => c.end - c.start >= 0.15) : []),
+    [project.notes, project.chords, showChords],
+  );
 
   const songLen = Math.max(duration, ...project.notes.map((n) => n.start + n.duration), 0);
   const hasSong = project.notes.length > 0 || !!audioUrl;
@@ -1062,6 +1150,105 @@ export default function App() {
         ))}
       </ul>
     </section>
+  );
+
+  const mixerCard = stems && (
+<section className="card mixer">
+                  <h3 className="ctitle">パートの音量</h3>
+                  <div className="row wrap presets">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['noGuitar', 'ギター抜き'],
+                        ['noVocals', '歌なし'],
+                        ['guitarOnly', 'ギターだけ'],
+                        ['drumsOnly', 'ドラムだけ'],
+                      ] as [MixPreset, string][]
+                    ).map(([k, l]) => (
+                      <button key={k} className="chip" onClick={() => setStems((ss) => (ss ? applyPreset(ss, k) : ss))}>
+                        {l}
+                      </button>
+                    ))}
+                  </div>
+                  {stems.map((t) => {
+                    const g = effectiveGain(t, stems);
+                    return (
+                      <div key={t.name} className={g > 0 ? 'mixrow' : 'mixrow off'}>
+                        <span className="mlabel">{t.label}</span>
+                        <button className={t.solo ? 'ms on solo' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, solo: !x.solo }))} aria-pressed={t.solo}>
+                          ソロ
+                        </button>
+                        <button className={t.mute ? 'ms on' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, mute: !x.mute }))} aria-pressed={t.mute}>
+                          消音
+                        </button>
+                        <input type="range" min={0} max={1.5} step={0.05} value={t.gain} onChange={(e) => setTrack(t.name, (x) => ({ ...x, gain: +e.target.value }))} aria-label={`${t.label}の音量`} />
+                        <span className="tnum mval">{Math.round(g * 100)}%</span>
+                      </div>
+                    );
+                  })}
+                  <p className="muted small">「原曲」か「両方」で再生すると、この組み合わせで流れます。</p>
+                </section>
+  );
+
+  const chordPane = (
+    <>
+      {busy && (
+        <div className="progress" role="status">
+          <div className="bar" style={{ width: `${Math.round(busy.ratio * 100)}%` }} />
+          <span>{busy.label}</span>
+        </div>
+      )}
+      {project.chords?.length ? (
+        <>
+          <ChordChart
+            spans={project.chords}
+            keyName={project.chordKey}
+            bpm={project.bpm}
+            offset={project.offset}
+            beatsPerBar={beatsPerBar}
+            time={time}
+            playing={playing}
+            instrument={instrumentOf(project)}
+            strings={project.tuning.length}
+            capo={project.capo}
+            standardTuning={project.tuning.join() === '64,59,55,50,45,40' || instrumentOf(project) === 'bass'}
+            onSeek={seek}
+            onEdit={setChordEdit}
+          />
+          <div className="quick two" role="group" aria-label="練習のしかた">
+            <button className={loopOn ? 'qbtn on' : 'qbtn'} onClick={() => setLoopOn(!loopOn)} aria-pressed={loopOn}>
+              <span>🔁</span>くり返し
+            </button>
+            <button className={metroOn ? 'qbtn on' : 'qbtn'} onClick={() => setMetroOn(!metroOn)} aria-pressed={metroOn}>
+              <span>♩</span>メトロノーム
+            </button>
+          </div>
+          {mixerCard}
+          <button className="linkrow" onClick={() => void makeChords()} disabled={!!busy || !audioUrl}>
+            音源からコード譜を作り直す
+          </button>
+          <p className="muted small">小節線がずれているときは、⚙ の「テンポと小節線」で合わせてから作り直してください。</p>
+        </>
+      ) : (
+        <div className="empty">
+          <div className="emptyicon" aria-hidden>
+            ♯
+          </div>
+          <p>コード譜はまだありません</p>
+          <div className="col">
+            <button className="primary" onClick={() => void makeChords()} disabled={!!busy || !audioUrl}>
+              音源からコード譜を作る
+            </button>
+            {!audioUrl && (
+              <button className="sub" onClick={() => goMake('load')}>
+                先に音源を読み込む
+              </button>
+            )}
+          </div>
+          <p className="muted small">パートに分けた音源だと、歌とドラムを抜いて判断するので精度が上がります。</p>
+        </div>
+      )}
+    </>
   );
 
   const emptyTab = (
@@ -1420,6 +1607,14 @@ export default function App() {
                       <span>{busy.label}</span>
                     </div>
                   )}
+                  <button className="tile card" onClick={() => void makeChords()} disabled={!!busy}>
+                    <span className="ticon">♯</span>
+                    <span className="ttext">
+                      <b>コード譜を作る</b>
+                      <small>{project.chords?.length ? 'もう一度作る（今のコード譜を置きかえます）' : '小節ごとのコード進行と押さえ方を出します'}</small>
+                    </span>
+                    <span className="chev">›</span>
+                  </button>
                   {project.notes.length > 0 && !busy && (
                     <button className="linkrow" onClick={goEdit}>
                       今のTAB譜を見る（{project.notes.length}音） ›
@@ -1545,6 +1740,18 @@ export default function App() {
       {/* ================= 練習 ================= */}
       {tab === 'play' && (
         <main className="pane">
+          <div className="seg viewseg" role="group" aria-label="表示">
+            <button className={playView === 'tab' ? 'on' : ''} onClick={() => setPlayView('tab')}>
+              TAB譜
+            </button>
+            <button className={playView === 'chord' ? 'on' : ''} onClick={() => setPlayView('chord')}>
+              コード譜
+            </button>
+          </div>
+          {playView === 'chord' ? (
+            chordPane
+          ) : (
+            <>
           {importNote && importBox}
           {tabView('play')}
           {!project.notes.length ? (
@@ -1605,43 +1812,7 @@ export default function App() {
 
               {fretboard}
 
-              {stems && (
-                <section className="card mixer">
-                  <h3 className="ctitle">パートの音量</h3>
-                  <div className="row wrap presets">
-                    {(
-                      [
-                        ['all', '全部'],
-                        ['noGuitar', 'ギター抜き'],
-                        ['noVocals', '歌なし'],
-                        ['guitarOnly', 'ギターだけ'],
-                        ['drumsOnly', 'ドラムだけ'],
-                      ] as [MixPreset, string][]
-                    ).map(([k, l]) => (
-                      <button key={k} className="chip" onClick={() => setStems((ss) => (ss ? applyPreset(ss, k) : ss))}>
-                        {l}
-                      </button>
-                    ))}
-                  </div>
-                  {stems.map((t) => {
-                    const g = effectiveGain(t, stems);
-                    return (
-                      <div key={t.name} className={g > 0 ? 'mixrow' : 'mixrow off'}>
-                        <span className="mlabel">{t.label}</span>
-                        <button className={t.solo ? 'ms on solo' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, solo: !x.solo }))} aria-pressed={t.solo}>
-                          ソロ
-                        </button>
-                        <button className={t.mute ? 'ms on' : 'ms'} onClick={() => setTrack(t.name, (x) => ({ ...x, mute: !x.mute }))} aria-pressed={t.mute}>
-                          消音
-                        </button>
-                        <input type="range" min={0} max={1.5} step={0.05} value={t.gain} onChange={(e) => setTrack(t.name, (x) => ({ ...x, gain: +e.target.value }))} aria-label={`${t.label}の音量`} />
-                        <span className="tnum mval">{Math.round(g * 100)}%</span>
-                      </div>
-                    );
-                  })}
-                  <p className="muted small">「原曲」か「両方」で再生すると、この組み合わせで流れます。</p>
-                </section>
-              )}
+              {mixerCard}
 
               <section className="card">
                 <button className="foldbtn" onClick={() => setPracticeMore(!practiceMore)} aria-expanded={practiceMore}>
@@ -1678,6 +1849,8 @@ export default function App() {
                 </span>
                 <span className="chev">›</span>
               </button>
+            </>
+          )}
             </>
           )}
         </main>
@@ -2249,6 +2422,18 @@ export default function App() {
         </div>
       )}
 
+      {chordEdit !== null && project.chords?.[chordEdit] && (
+        <ChordEditSheet
+          span={project.chords[chordEdit]}
+          onPick={(name) => setChordAt(chordEdit, name)}
+          onDelete={() => setChordAt(chordEdit, null)}
+          onClose={() => setChordEdit(null)}
+          onPlay={() => {
+            seek(project.chords![chordEdit].start);
+          }}
+        />
+      )}
+
       {onboard && <Onboarding onDone={finishOnboarding} />}
 
       {msg && (
@@ -2256,6 +2441,75 @@ export default function App() {
           {msg}
         </div>
       )}
+    </div>
+  );
+}
+
+/** コードを直すシート：候補・ルート・種類から選ぶ */
+function ChordEditSheet({ span, onPick, onDelete, onClose, onPlay }: { span: ChordChartSpan; onPick: (name: string) => void; onDelete: () => void; onClose: () => void; onPlay: () => void }) {
+  const cur = span.chord ?? parseChordName(span.name);
+  const [root, setRoot] = useState<number>(cur?.root ?? 0);
+  const [q, setQ] = useState<string>(cur?.q ?? '');
+  const flats = /b/.test(span.name.slice(1, 2)) || [span.name, ...span.alts].some((n) => /^[A-G]b/.test(n));
+  const NAMES = flats ? ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'] : ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+  const picked = chordLabel({ root, q }, flats ? 'flat' : 'mixed');
+  return (
+    <div className="modal" role="dialog" aria-label="コードを直す">
+      <div className="sheet">
+        <div className="sheethead">
+          <h2>コードを直す</h2>
+          <button className="iconbtn" onClick={onClose} aria-label="閉じる">
+            ✕
+          </button>
+        </div>
+        <div className="row between">
+          <span>
+            今：<b className="big">{span.name}</b>
+            {span.conf < 0.3 && span.name !== 'N.C.' && <span className="muted small">（自信なし）</span>}
+          </span>
+          <button className="sub small" onClick={onPlay}>
+            ▶ ここから聴く
+          </button>
+        </div>
+        {span.alts.length > 0 && (
+          <>
+            <span className="lbl">ほかの候補</span>
+            <div className="row wrap">
+              {span.alts.map((a) => (
+                <button key={a} className="chip" onClick={() => onPick(a)}>
+                  {a}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        <span className="lbl">自分で選ぶ</span>
+        <div className="rootgrid">
+          {NAMES.map((n, i) => (
+            <button key={n} className={root === i ? 'on' : ''} onClick={() => setRoot(i)}>
+              {n}
+            </button>
+          ))}
+        </div>
+        <div className="row wrap">
+          {QUALITIES.map((x) => (
+            <button key={x.q} className={q === x.q ? 'chip on' : 'chip'} onClick={() => setQ(x.q)}>
+              {x.q === '' ? 'メジャー' : x.q}
+            </button>
+          ))}
+        </div>
+        <button className="primary wide" onClick={() => onPick(picked)}>
+          {picked} にする
+        </button>
+        <div className="row">
+          <button className="ghost small grow" onClick={() => onPick('N.C.')}>
+            N.C.（休み）
+          </button>
+          <button className="ghost small grow" onClick={onDelete}>
+            前のコードとつなげる
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
