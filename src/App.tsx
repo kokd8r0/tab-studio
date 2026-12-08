@@ -14,6 +14,7 @@ import { ChordChart } from './ui/ChordChart';
 import { chordLabel, parseChordName, QUALITIES, type ChordChartSpan } from './core/music/chordRec';
 import { Onboarding, HelpPage, ONBOARD_KEY } from './ui/Help';
 import type { ImportedScore } from './core/import/types';
+import { prewarmPlucks } from './ui/platform';
 import { saveFile, saveMessage, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -106,7 +107,11 @@ export default function App() {
   const [chordEdit, setChordEdit] = useState<number | null>(null);
   const [importChoice, setImportChoice] = useState<null | { score: ImportedScore; name: string }>(null);
   /** 読み込んだときの報告（読めなかった所など）。閉じるまで出しておく */
-  const [importNote, setImportNote] = useState<null | { head: string; lines: string[] }>(null);
+  const [importNote, setImportNote] = useState<null | { head: string; lines: string[]; action?: { label: string; run: () => void } }>(null);
+  // TAB譜の音を、使う高さのぶんだけ先に作っておく
+  useEffect(() => {
+    prewarmPlucks(project.notes.map((n) => n.pitch));
+  }, [project.notes]);
   const engineRef = useRef<{ stop: () => void } | null>(null);
   const [pxPerSec, setPxPerSec] = useState(120);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -423,8 +428,9 @@ export default function App() {
       for (const t of tracks) void saveAudio(`${p.id}:stem:${t.name}`, t.original ?? new Blob());
     }
     void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
-    if (pkg.tempoBpm && !keepProject) setProject((q) => ({ ...q, bpm: pkg.tempoBpm! }));
-    if (!keepProject) goMake('analyze');
+    if (pkg.tempoBpm && !keepProject && !cur.notes.length) setProject((q) => ({ ...q, bpm: pkg.tempoBpm! }));
+    if (!keepProject && cur.notes.length >= 4) void alignToAudio({ stems: tracks });
+    else if (!keepProject) goMake('analyze');
     setMsg(
       `${tracks.length}つのパートを読み込みました（${tracks.map((t) => t.label).join('・')}）。音量は「練習」の「パートの音量」で変えられます` +
         (pkg.trimStartSec ? `。Colabで ${fmt(pkg.trimStartSec)} から切り出した音です` : '') +
@@ -519,8 +525,13 @@ export default function App() {
       void saveAudio(p.id, src);
       // AIの準備を先に始めておく（解析ボタンを押したときの待ち時間を減らす）
       void import('./core/audio').then((a) => a.preloadModel()).catch(() => undefined);
-      setMsg(decoded ? `動画から音を取り出しました（${fmt(decoded.duration)}）` : '音源を読み込みました');
-      goMake('analyze');
+      if (project.notes.length >= 4) {
+        // 読み込んだTAB譜がある：音源に自動で合わせる
+        void alignToAudio({ blob: src, decoded });
+      } else {
+        setMsg(decoded ? `動画から音を取り出しました（${fmt(decoded.duration)}）` : '音源を読み込みました');
+        goMake('analyze');
+      }
     } catch (e) {
       setMsg('読み込めませんでした：' + (e instanceof Error ? e.message : String(e)));
     }
@@ -566,6 +577,8 @@ export default function App() {
     setMsg(head);
     setImportNote(score.warnings.length ? { head, lines: score.warnings } : null);
     goEdit();
+    // 先に音源を読み込んであれば、TAB譜をその音源に自動で合わせる
+    if (keepAudio && t.notes.length >= 4) setTimeout(() => void alignRef.current(), 80);
   };
   const onImported = (score: ImportedScore, name: string) => {
     const usable = score.tracks.map((t, i) => ({ t, i })).filter((x) => !x.t.isDrum && x.t.notes.length);
@@ -703,6 +716,97 @@ export default function App() {
       abortRef.current = null;
     }
   };
+
+  // ---- TAB譜と音源を自動で合わせる ----
+  /** src を省略すると、今の音源（パートがあればパート）で合わせる */
+  const alignToAudio = async (src?: { stems?: StemTrack[] | null; blob?: Blob | null; decoded?: AudioBuffer | null }) => {
+    const notes = project.notes;
+    if (notes.length < 4) {
+      setMsg('合わせるには、TAB譜に音が4つ以上いります');
+      return;
+    }
+    const st = src ? src.stems ?? null : stems;
+    const blob = src ? src.blob ?? null : audioBlobRef.current;
+    let decoded = src ? src.decoded ?? null : decodedRef.current;
+    if (!st && !blob) {
+      setMsg('先に音源を読み込んでください');
+      return;
+    }
+    try {
+      setBusy({ ratio: 0.1, label: 'TAB譜と音源を合わせています…' });
+      await new Promise((r) => setTimeout(r, 30));
+      let samples: Float32Array;
+      let sr: number;
+      if (st && st.length) {
+        // TAB譜の楽器のパートがあれば、それだけで合わせる（ほかの楽器にまどわされない）
+        const want = instrumentOf(project) === 'bass' ? 'bass' : 'guitar';
+        const energy = (d: Float32Array) => {
+          let e = 0;
+          for (let i = 0; i < d.length; i += 64) e += d[i] * d[i];
+          return e;
+        };
+        const part = st.find((t) => t.name === want);
+        const use = part && energy(part.data) > 1e-3 ? [part] : st.filter((t) => t.name !== 'vocals' && t.name !== 'drums');
+        sr = MIX_RATE;
+        samples = new Float32Array(Math.max(...use.map((t) => t.data.length)));
+        for (const t of use) for (let i = 0; i < t.data.length; i++) samples[i] += t.data[i];
+      } else {
+        const audio = await import('./core/audio');
+        if (!decoded) {
+          decoded = await audio.decodeFile(blob!);
+          decodedRef.current = decoded;
+        }
+        samples = await audio.toMono22050(decoded!);
+        sr = 22050;
+      }
+      setBusy({ ratio: 0.5, label: 'TAB譜と音源を合わせています…' });
+      await new Promise((r) => setTimeout(r, 30));
+      const { alignNotesToAudio } = await import('./core/music/align');
+      const r = alignNotesToAudio(notes, samples, sr);
+      if (!r || r.score < 0.35) {
+        setImportNote({ head: '自動ではうまく合わせられませんでした', lines: ['TAB譜と音源が同じ曲・同じキーか確かめてください', '⚙ の「テンポと小節線」で手で合わせることもできます'] });
+        return;
+      }
+      const before = { notes: project.notes, bpm: project.bpm, offset: project.offset, chords: project.chords };
+      const mapped = notes.map((n) => {
+        const s0 = r.map(n.start);
+        return { ...n, start: Math.max(0, s0), duration: Math.max(0.03, r.map(n.start + n.duration) - s0) };
+      });
+      const chords = project.chords?.map((c) => ({ ...c, start: Math.max(0, r.map(c.start)), end: Math.max(0, r.map(c.end)) }));
+      setPast((h) => [...h.slice(-80), project.notes]);
+      setFuture([]);
+      setProject((p) => ({ ...p, notes: mapped, bpm: p.bpm / r.scale, offset: Math.max(0, r.map(p.offset)), chords, updatedAt: Date.now() }));
+      setListen('both');
+      const pct = Math.round((1 / r.scale) * 100);
+      setImportNote({
+        head: 'TAB譜を音源に合わせました',
+        lines: [
+          `TAB譜の1小節目は、音源の ${fmt(Math.max(0, r.map(project.offset)))} から`,
+          Math.abs(pct - 100) >= 1 ? `音源のテンポは TAB譜の ${pct}%（♩${Math.round(project.bpm / r.scale)}）` : 'テンポは TAB譜と同じ',
+          r.linear ? '「両方」で再生して、ずれていないか聴いてみてください' : 'テンポが揺れている演奏だったので、揺れに合わせて曲げました（小節線は平均のテンポです）',
+          ...(r.score < 0.55 ? ['合い方が少し怪しいです。ずれていたら下のボタンで戻せます'] : []),
+        ],
+        action: {
+          label: '合わせる前に戻す',
+          run: () => {
+            setProject((p) => ({ ...p, ...before, updatedAt: Date.now() }));
+            setImportNote(null);
+            setMsg('合わせる前に戻しました');
+          },
+        },
+      });
+      setTab('play');
+      setPlayView('tab');
+    } catch (e) {
+      setMsg('合わせられませんでした：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // 最新の alignToAudio（状態が変わったあとに呼ぶため）
+  const alignRef = useRef(alignToAudio);
+  alignRef.current = alignToAudio;
 
   // ---- コード譜（音源からコード進行を当てる） ----
   const makeChords = async () => {
@@ -1149,6 +1253,11 @@ export default function App() {
           <li key={l}>{l}</li>
         ))}
       </ul>
+      {importNote.action && (
+        <button className="sub small" onClick={importNote.action.run}>
+          {importNote.action.label}
+        </button>
+      )}
     </section>
   );
 
@@ -1700,6 +1809,16 @@ export default function App() {
                     disabled={project.notes.length < 8}
                   >
                     テンポと小節線を自動で合わせる
+                  </button>
+                  <button
+                    className="menuitem"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      void alignToAudio();
+                    }}
+                    disabled={project.notes.length < 4 || !audioUrl}
+                  >
+                    TAB譜を音源に合わせる（読み込んだTAB譜用）
                   </button>
                   <label className="menuitem check">
                     <input type="checkbox" checked={showBoard} onChange={(e) => setShowBoard(e.target.checked)} /> 指板図を出す
@@ -2281,6 +2400,16 @@ export default function App() {
               <div className="row wrap">
                 <button className="sub" onClick={autoTempo} disabled={project.notes.length < 8}>
                   自動で合わせる
+                </button>
+                <button
+                  className="sub"
+                  onClick={() => {
+                    setShowSettings(false);
+                    void alignToAudio();
+                  }}
+                  disabled={project.notes.length < 4 || !audioUrl}
+                >
+                  TAB譜を音源に合わせる
                 </button>
                 <button className="ghost small" onClick={() => void estimate()} disabled={!project.notes.length}>
                   テンポだけ推定

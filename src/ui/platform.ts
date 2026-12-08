@@ -1,3 +1,4 @@
+import { synthPluck } from '../core/audio/pluckSynth';
 // ファイルの保存（ダウンロード）と、TAB譜の音を鳴らす簡単なシンセ。
 
 type Downloads = { save: (a: { filename: string; data: Blob | string }) => Promise<unknown> };
@@ -88,49 +89,49 @@ export function audioCtx(): AudioContext {
   return ctx;
 }
 
-// 弦をはじいた音を「カープラス・ストロング法」で作る。
-// ランダムな雑音を、弦1往復ぶんの長さのループに入れて、少しずつならしながら繰り返すと、
-// だんだん角が取れて「ポーン」と減衰する弦の音になる。音の高さごとに1回だけ作って使い回す。
+// 弦をはじいた音：倍音を重ねて作る（雑音を使わないのでザラザラしない）。音の高さごとに1回だけ作って使い回す。
 const ksCache = new Map<number, AudioBuffer>();
 function ksBuffer(c: AudioContext, pitch: number): AudioBuffer {
   const hit = ksCache.get(pitch);
   if (hit && hit.sampleRate === c.sampleRate) return hit;
-  const sr = c.sampleRate;
-  const f = 440 * Math.pow(2, (pitch - 69) / 12);
-  const len = Math.floor(sr * 2.4);
-  const buf = c.createBuffer(1, len, sr);
-  const out = buf.getChannelData(0);
-  const period = sr / f;
-  const N = Math.max(2, Math.floor(period));
-  const frac = period - N; // 半端ぶんは1次の補間で音程を合わせる
-  const ring = new Float32Array(N);
-  // はじいた瞬間の形：少し丸めた雑音（ピックで弾いた感じ）
-  let prev = 0;
-  for (let i = 0; i < N; i++) {
-    const r = Math.random() * 2 - 1;
-    prev = prev * 0.5 + r * 0.5;
-    ring[i] = prev;
-  }
-  // 低い弦ほどゆっくり減衰
-  const decay = 0.996 + Math.min(0.0035, (60 - Math.min(pitch, 60)) * 0.00015);
-  let idx = 0;
-  let last = 0;
-  for (let i = 0; i < len; i++) {
-    const a = ring[idx];
-    const b = ring[(idx + 1) % N];
-    const v = decay * (0.5 * (a + b));
-    const y = v * (1 - frac) + last * frac;
-    last = v;
-    ring[idx] = y;
-    out[i] = a;
-    idx = (idx + 1) % N;
-  }
-  // 音量をそろえる
-  let peak = 0;
-  for (let i = 0; i < Math.min(len, sr / 10); i++) peak = Math.max(peak, Math.abs(out[i]));
-  if (peak > 0) for (let i = 0; i < len; i++) out[i] /= peak;
+  const data = synthPluck(c.sampleRate, pitch);
+  const buf = c.createBuffer(1, data.length, c.sampleRate);
+  buf.getChannelData(0).set(data);
   ksCache.set(pitch, buf);
   return buf;
+}
+
+/** 使う音の高さぶんの音を、ひまなときに先に作っておく（再生を始めた瞬間に詰まらないように） */
+export function prewarmPlucks(pitches: Iterable<number>): void {
+  const todo = [...new Set(pitches)].filter((p) => !ksCache.has(p));
+  if (!todo.length) return;
+  const step = () => {
+    const c = audioCtxIfAny();
+    if (!c) return;
+    const p = todo.shift();
+    if (p === undefined) return;
+    ksBuffer(c, p);
+    setTimeout(step, 15);
+  };
+  setTimeout(step, 50);
+}
+function audioCtxIfAny(): AudioContext | null {
+  return ctx;
+}
+
+// 全部の音をここに通す：重なっても割れないように、音量の上限をかける
+let bus: { c: AudioContext; node: AudioNode } | null = null;
+function outBus(c: AudioContext): AudioNode {
+  if (bus && bus.c === c) return bus.node;
+  const comp = c.createDynamicsCompressor();
+  comp.threshold.value = -10;
+  comp.knee.value = 6;
+  comp.ratio.value = 8;
+  comp.attack.value = 0.003;
+  comp.release.value = 0.15;
+  comp.connect(c.destination);
+  bus = { c, node: comp };
+  return comp;
 }
 
 /** 弦の音を鳴らす。when = 今から何秒後か、dur = 押さえている長さ（秒） */
@@ -151,7 +152,7 @@ export function pluckAt(c: AudioContext, pitch: number, t: number, dur: number, 
   g.gain.setValueAtTime(amp, t);
   g.gain.setValueAtTime(amp, t + hold);
   g.gain.exponentialRampToValueAtTime(0.0001, t + hold + 0.12); // 指を離したら止まる
-  src.connect(g).connect(c.destination);
+  src.connect(g).connect(outBus(c));
   src.start(t);
   src.stop(t + hold + 0.15);
   voices.add(src);
@@ -182,7 +183,7 @@ export function clickAt(c: AudioContext, t: number, accent: boolean, volume = 1)
   g.gain.setValueAtTime(0.0001, t);
   g.gain.exponentialRampToValueAtTime(amp, t + 0.002);
   g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
-  o.connect(g).connect(c.destination);
+  o.connect(g).connect(outBus(c));
   o.start(t);
   o.stop(t + 0.06);
   clicks.add(o);

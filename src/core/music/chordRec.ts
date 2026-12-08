@@ -47,6 +47,8 @@ function fftInPlace(re: Float64Array, im: Float64Array) {
 export interface ChromaFrames {
   /** 1フレームの秒数 */
   hop: number;
+  /** フレーム k が表す時刻は k × hop + center（窓の真ん中） */
+  center: number;
   /** 中〜高い音のクロマ（フレーム × 12） */
   treble: Float32Array[];
   /** 低い音（ベース）のクロマ */
@@ -108,7 +110,7 @@ export function computeChroma(samples: Float32Array, sr: number, bassSamples?: F
     for (const { bin, pc, w } of bassMap) bs[pc] += mb[bin] * mb[bin] * w;
     bass.push(bs);
   }
-  return { hop: hopN / sr, treble, bass, energy };
+  return { hop: hopN / sr, center: N / 2 / sr, treble, bass, energy };
 }
 
 // ---------------- 拍の見当（テンポがわからないとき） ----------------
@@ -372,8 +374,8 @@ export function recognizeChords(ch: ChromaFrames, opts: RecognizeOptions): Chord
   const be: number[] = [];
   const total = new Float32Array(12);
   for (const { t0, t1 } of beats) {
-    const f0 = Math.max(0, Math.floor(t0 / ch.hop));
-    const f1 = Math.min(T - 1, Math.max(f0, Math.ceil(t1 / ch.hop) - 1));
+    const f0 = Math.max(0, Math.floor((t0 - ch.center) / ch.hop));
+    const f1 = Math.min(T - 1, Math.max(f0, Math.ceil((t1 - ch.center) / ch.hop) - 1));
     const t = new Float32Array(12);
     const b = new Float32Array(12);
     let e = 0;
