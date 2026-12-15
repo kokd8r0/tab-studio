@@ -1,4 +1,4 @@
-import { synthPluck } from '../core/audio/pluckSynth';
+import { synthPluck, synthPluckBright, type PluckTone } from '../core/audio/pluckSynth';
 // ファイルの保存（ダウンロード）と、TAB譜の音を鳴らす簡単なシンセ。
 
 type Downloads = { save: (a: { filename: string; data: Blob | string }) => Promise<unknown> };
@@ -89,12 +89,34 @@ export function audioCtx(): AudioContext {
   return ctx;
 }
 
-// 弦をはじいた音：倍音を重ねて作る（雑音を使わないのでザラザラしない）。音の高さごとに1回だけ作って使い回す。
+// 弦をはじいた音。音色は2つ：bright＝前のジャキジャキした音、soft＝倍音を重ねたやわらかい音。
+// 音の高さごとに1回だけ作って使い回す。
+const TONE_KEY = 'tab-studio-tone';
+let tone: PluckTone = (() => {
+  try {
+    return localStorage.getItem(TONE_KEY) === 'soft' ? 'soft' : 'bright';
+  } catch {
+    return 'bright';
+  }
+})();
+export function getPluckTone(): PluckTone {
+  return tone;
+}
+export function setPluckTone(t: PluckTone): void {
+  if (t === tone) return;
+  tone = t;
+  ksCache.clear();
+  try {
+    localStorage.setItem(TONE_KEY, t);
+  } catch {
+    /* noop */
+  }
+}
 const ksCache = new Map<number, AudioBuffer>();
 function ksBuffer(c: AudioContext, pitch: number): AudioBuffer {
   const hit = ksCache.get(pitch);
   if (hit && hit.sampleRate === c.sampleRate) return hit;
-  const data = synthPluck(c.sampleRate, pitch);
+  const data = tone === 'soft' ? synthPluck(c.sampleRate, pitch) : synthPluckBright(c.sampleRate, pitch);
   const buf = c.createBuffer(1, data.length, c.sampleRate);
   buf.getChannelData(0).set(data);
   ksCache.set(pitch, buf);

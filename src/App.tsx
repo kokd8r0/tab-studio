@@ -14,7 +14,7 @@ import { ChordChart } from './ui/ChordChart';
 import { chordLabel, parseChordName, QUALITIES, type ChordChartSpan } from './core/music/chordRec';
 import { Onboarding, HelpPage, ONBOARD_KEY } from './ui/Help';
 import type { ImportedScore } from './core/import/types';
-import { prewarmPlucks } from './ui/platform';
+import { prewarmPlucks, getPluckTone, setPluckTone } from './ui/platform';
 import { saveFile, saveMessage, pluck, pluckAt, stopAllVoices, audioCtx, clickAt, stopAllClicks } from './ui/platform';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -129,6 +129,7 @@ export default function App() {
   // 単音モード：null ＝ 自動（ベースのときだけオン）
   const [monoPref, setMonoPref] = useState<boolean | null>(null);
   const [speed, setSpeed] = useState(1);
+  const [tone, setTone] = useState(getPluckTone());
   const [midiChoice, setMidiChoice] = useState<null | { bpm: number; timeSig: [number, number]; tracks: { name: string; notes: NoteEvent[]; isDrum: boolean }[] }>(null);
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -2325,6 +2326,28 @@ export default function App() {
                 ✕
               </button>
             </div>
+            <h3 className="sectitle">TABの音</h3>
+            <section className="card">
+              <div className="seg instseg" role="group" aria-label="TABの音">
+                {(['bright', 'soft'] as const).map((k) => (
+                  <button
+                    key={k}
+                    className={tone === k ? 'on' : ''}
+                    onClick={() => {
+                      setPluckTone(k);
+                      setTone(k);
+                      const base = instrumentOf(project) === 'bass' ? [33, 40, 45, 40] : [52, 57, 64, 59];
+                      base.forEach((p, i) => pluck(p, i * 0.28, 0.5, 0.75));
+                      prewarmPlucks(project.notes.map((n) => n.pitch));
+                    }}
+                  >
+                    {k === 'bright' ? 'ジャキジャキ' : 'やわらかい'}
+                  </button>
+                ))}
+              </div>
+              <p className="hint">押すと試しに鳴ります。ジャキジャキ＝前からの明るい音、やわらかい＝丸くこもった音。</p>
+            </section>
+
             <h3 className="sectitle">楽器とチューニング</h3>
             <section className="card">
               <div className="seg instseg" role="group" aria-label="楽器">

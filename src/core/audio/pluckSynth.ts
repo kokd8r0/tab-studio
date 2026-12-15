@@ -8,9 +8,91 @@
 export interface PluckOptions {
   /** 長さ（秒） */
   seconds?: number;
+  /** 雑音の種（テスト用。省くと毎回ちがう） */
+  seed?: number;
 }
 
-/** 1音ぶんの波形（音量は最大1にそろえる） */
+/** TABを鳴らす音色：bright＝前のジャキジャキした音、soft＝やわらかい音 */
+export type PluckTone = 'bright' | 'soft';
+
+/**
+ * 前の「ジャキジャキ」した音（カープラス・ストロング法）。
+ * 雑音を弦1往復ぶんのループに入れて、ならしながら繰り返す。
+ * ギターの高さ（C3以上）は前とまったく同じ作り方。
+ * ベースの低い音だけ「シャー」が残るので、はじく雑音を丸め、高すぎる成分を早めに消す。
+ */
+export function synthPluckBright(sr: number, pitch: number, opts: PluckOptions = {}): Float32Array {
+  const len = Math.floor(sr * (opts.seconds ?? 2.4));
+  const out = new Float32Array(len);
+  const f = 440 * Math.pow(2, (pitch - 69) / 12);
+  const period = sr / f;
+  const N = Math.max(2, Math.floor(period));
+  const frac = period - N;
+  const ring = new Float32Array(N);
+  let seed = opts.seed ?? Math.floor(Math.random() * 2147483646) + 1;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed / 2147483647) * 2 - 1;
+  };
+  const low = pitch < 48;
+  let prev = 0;
+  for (let i = 0; i < N; i++) {
+    prev = prev * 0.5 + rand() * 0.5;
+    ring[i] = prev;
+  }
+  if (low) {
+    // はじく雑音をもう少し丸める（ループを何周かなめらかにするのと同じ）
+    for (let pass = 0; pass < 3; pass++) {
+      let p0 = ring[N - 1];
+      for (let i = 0; i < N; i++) {
+        p0 = p0 * 0.55 + ring[i] * 0.45;
+        ring[i] = p0;
+      }
+    }
+    let m = 0;
+    for (let i = 0; i < N; i++) m += ring[i];
+    m /= N;
+    let pk = 0;
+    for (let i = 0; i < N; i++) {
+      ring[i] -= m; // 直流をぬく
+      pk = Math.max(pk, Math.abs(ring[i]));
+    }
+    if (pk > 0) for (let i = 0; i < N; i++) ring[i] /= pk;
+  }
+  const decay = 0.996 + Math.min(0.0035, (60 - Math.min(pitch, 60)) * 0.00015);
+  let idx = 0;
+  let last = 0;
+  for (let i = 0; i < len; i++) {
+    const a = ring[idx];
+    const b = ring[(idx + 1) % N];
+    const v = decay * (0.5 * (a + b));
+    ring[idx] = v * (1 - frac) + last * frac;
+    last = v;
+    out[i] = a;
+    idx = (idx + 1) % N;
+  }
+  if (low) {
+    // 低い音は、基音の30倍くらいより上（ほぼ雑音）を2段の低域フィルタで落とす。ベースの弦の明るさは残す
+    const fc = Math.min(3200, Math.max(1400, f * 30));
+    const k = 1 - Math.exp((-2 * Math.PI * fc) / sr);
+    let y1 = 0;
+    let y2 = 0;
+    for (let i = 0; i < len; i++) {
+      y1 += k * (out[i] - y1);
+      y2 += k * (y1 - y2);
+      out[i] = y2;
+    }
+  }
+  // 最後はなめらかに 0 へ
+  const rel = Math.floor(sr * 0.05);
+  for (let i = 0; i < rel && i < len; i++) out[len - 1 - i] *= i / rel;
+  let peak = 0;
+  for (let i = 0; i < Math.min(len, sr / 10); i++) peak = Math.max(peak, Math.abs(out[i]));
+  if (peak > 0) for (let i = 0; i < len; i++) out[i] /= peak;
+  return out;
+}
+
+/** やわらかい音：1音ぶんの波形（音量は最大1にそろえる） */
 export function synthPluck(sr: number, pitch: number, opts: PluckOptions = {}): Float32Array {
   const len = Math.floor(sr * (opts.seconds ?? 2.4));
   const out = new Float32Array(len);
